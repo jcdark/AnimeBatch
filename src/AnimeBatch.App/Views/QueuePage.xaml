@@ -39,9 +39,16 @@
             </StackPanel>
         </StackPanel>
 
-        <StackPanel Grid.Row="3">
-            <InfoBar x:Name="Info" IsOpen="False" IsClosable="True" Severity="Informational" />
-            <ListView x:Name="JobsList" SelectionMode="Single" Margin="0,8,0,0">
+        <!-- Grid (NÃO StackPanel): o StackPanel mede os filhos com altura infinita — a
+             ListView crescia além da janela e o scroll interno NUNCA ativava (sem barra de
+             rolagem com muitos jobs na fila; visto pelo dono com 17 jobs em 29/11) -->
+        <Grid Grid.Row="3">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+            <InfoBar Grid.Row="0" x:Name="Info" IsOpen="False" IsClosable="True" Severity="Informational" />
+            <ListView Grid.Row="1" x:Name="JobsList" SelectionMode="Single" Margin="0,8,0,0">
                 <ListView.ItemTemplate>
                     <DataTemplate x:DataType="vm:JobRowViewModel">
                         <Grid Padding="8,6" ColumnSpacing="10" Background="Transparent">
@@ -79,6 +86,6 @@
                     </DataTemplate>
                 </ListView.ItemTemplate>
             </ListView>
-        </StackPanel>
+        </Grid>
     </Grid>
 </Page>

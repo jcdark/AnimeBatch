@@ -16,4 +16,8 @@ public static class AppDataPaths
 
     /// <summary>Grades de capítulos da Calibragem Automática (calibracoes\), ao lado do banco.</summary>
     public static string CalibrationsDir => Path.Combine(Root, "calibracoes");
+
+    /// <summary>Cache dos pacotes de vídeo lidos para o gráfico de bitrate (bitrate-profiles\),
+    /// ao lado do banco — validado por caminho+tamanho+mtime, reaproveitado entre sessões.</summary>
+    public static string BitrateProfilesDir => Path.Combine(Root, "bitrate-profiles");
 }

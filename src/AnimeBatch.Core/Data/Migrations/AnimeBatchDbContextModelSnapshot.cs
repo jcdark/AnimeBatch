@@ -152,6 +152,9 @@ namespace AnimeBatch.Core.Data.Migrations
                     b.Property<double?>("QualityVmaf")
                         .HasColumnType("REAL");
 
+                    b.Property<string>("SourcePath")
+                        .HasColumnType("TEXT");
+
                     b.Property<double>("StartSeconds")
                         .HasColumnType("REAL");
 

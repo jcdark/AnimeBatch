@@ -76,15 +76,16 @@
                     <RowDefinition Height="Auto" />
                 </Grid.RowDefinitions>
 
-                <!-- Detalhes do episódio: só aparecem com um vídeo selecionado -->
-                <Grid Grid.Row="0" x:Name="DetailPanel" Visibility="Collapsed" RowSpacing="10">
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="*" />
-                    </Grid.RowDefinitions>
+                    <!-- Detalhes do episódio: só aparecem com um vídeo selecionado -->
+                    <Grid Grid.Row="0" x:Name="DetailPanel" Visibility="Collapsed" RowSpacing="10">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                        </Grid.RowDefinitions>
 
                     <TextBlock Grid.Row="0" x:Name="MatchLabel" FontSize="15" FontWeight="SemiBold" TextWrapping="Wrap" />
                     <TextBlock Grid.Row="1" x:Name="EpisodeInfoLabel" Foreground="Gray" TextWrapping="Wrap" />
@@ -103,146 +104,176 @@
                                    VerticalAlignment="Center" HorizontalAlignment="Right" />
                     </Grid>
 
-                    <Grid Grid.Row="3">
+                    <!-- Perfil de bitrate: curva de kbps por janela de 5s ao longo do tempo.
+                         Arrastar sobre a curva seleciona um trecho → capítulo temporário.
+                         Nos ordenados a curva é composta na linha do tempo VIRTUAL. -->
+                    <Expander Grid.Row="3" x:Name="BitrateExpander" Margin="0,2,0,0" IsExpanded="True"
+                              HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                        <Expander.Header>
+                            <StackPanel Orientation="Horizontal" Spacing="10">
+                                <TextBlock x:Name="BitrateTitle" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                <TextBlock x:Name="BitrateSummary" FontSize="12" Foreground="Gray" VerticalAlignment="Center" />
+                            </StackPanel>
+                        </Expander.Header>
+                        <Grid x:Name="BitrateHost" Height="150">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="*" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+                            <Canvas Grid.Row="0" x:Name="BitrateCanvas" Background="Transparent"
+                                    PointerPressed="BitrateCanvas_PointerPressed"
+                                    PointerMoved="BitrateCanvas_PointerMoved"
+                                    PointerReleased="BitrateCanvas_PointerReleased"
+                                    PointerExited="BitrateCanvas_PointerExited"
+                                    PointerCaptureLost="BitrateCanvas_PointerCaptureLost"
+                                    PointerWheelChanged="BitrateZoom_PointerWheelChanged"
+                                    SizeChanged="BitratePlot_SizeChanged" />
+                            <!-- barra colorida, parte do MESMO gráfico: mesma janela de zoom/pan
+                                 e mesma escala x da curva (sem margem própria — os blocos são
+                                 posicionados pela geometria do plot). O passo afina com o zoom
+                                 (1 min → 5 s); verde = até a média, amarelo = entre média e
+                                 meio do vão até o pico, vermelho = perto do pico (régua do
+                                 cabeçalho mín | média | pico) -->
+                            <Canvas Grid.Row="1" x:Name="BitrateBands" Height="10" Margin="0,3,0,0"
+                                    Background="Transparent"
+                                    PointerWheelChanged="BitrateZoom_PointerWheelChanged"
+                                    SizeChanged="BitratePlot_SizeChanged" />
+                            <!-- barra de rolagem PRÓPRIA do zoom: sempre visível quando há
+                                 zoom (a fina da WinUI esconde o polegar sem hover e ficava
+                                 invisível) — trilho + polegar arrastável com o mouse -->
+                            <Grid Grid.Row="2" x:Name="BitrateBar" Height="14" Margin="8,2,8,0"
+                                  Background="Transparent" Visibility="Collapsed"
+                                  PointerPressed="BitrateBar_PointerPressed"
+                                  PointerMoved="BitrateBar_PointerMoved"
+                                  PointerReleased="BitrateBar_PointerReleased"
+                                  PointerCaptureLost="BitrateBar_PointerCaptureLost">
+                                <Border x:Name="BitrateBarTrack" CornerRadius="3"
+                                        Background="{ThemeResource CardStrokeColorDefaultBrush}"
+                                        Opacity="0.45" VerticalAlignment="Stretch" />
+                                <!-- fill vem do code-behind (AccentColor com fallback):
+                                     SystemAccentColorPrimaryBrush NAO existe nesta app -->
+                                <Border x:Name="BitrateBarThumb" CornerRadius="3" MinWidth="24"
+                                        HorizontalAlignment="Left" VerticalAlignment="Stretch" />
+                            </Grid>
+                            <TextBlock Grid.Row="0" x:Name="BitrateStatus" Foreground="Gray" TextWrapping="Wrap"
+                                       HorizontalAlignment="Center" VerticalAlignment="Center"
+                                       Visibility="Collapsed" MaxWidth="500" TextAlignment="Center" />
+                            <!-- rótulo flutuante do hover (tempo · kbps no ponto) -->
+                            <Border Grid.Row="0" x:Name="BitrateHover" CornerRadius="3" Padding="6,2"
+                                    Background="{ThemeResource AcrylicBackgroundFillColorDefaultBrush}"
+                                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1"
+                                    HorizontalAlignment="Left" VerticalAlignment="Top"
+                                    IsHitTestVisible="False" Visibility="Collapsed">
+                                <TextBlock x:Name="BitrateHoverText" FontSize="11" />
+                            </Border>
+                            <!-- chip do trecho selecionado: média + criar capítulo temporário -->
+                            <Border Grid.Row="0" x:Name="BitrateChip" CornerRadius="4" Padding="10,4"
+                                    Background="{ThemeResource AcrylicBackgroundFillColorDefaultBrush}"
+                                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1"
+                                    HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="0,0,0,4"
+                                    Visibility="Collapsed">
+                                <StackPanel Orientation="Horizontal" Spacing="10">
+                                    <TextBlock x:Name="BitrateChipText" FontSize="12" VerticalAlignment="Center" />
+                                    <Button x:Name="BtnCreateTempChapter" Click="BtnCreateTempChapter_Click"
+                                            Padding="10,2" FontSize="12"
+                                            Style="{StaticResource AccentButtonStyle}" />
+                                    <Button Click="BtnClearBitrateSelection_Click" Padding="8,2" FontSize="12" Content="✕"
+                                            ToolTipService.ToolTip="Limpar seleção" />
+                                </StackPanel>
+                            </Border>
+                        </Grid>
+                    </Expander>
+
+                    <Grid Grid.Row="4">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
                         <TextBlock Grid.Column="0" x:Name="ChaptersHeader" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center" />
                         <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
-                            <!-- Calibragem Automática: substitui o Resetar (que agora vive no menu ⋯) -->
-                            <Button x:Name="BtnCalibrate" Click="BtnCalibrate_Click"
+                            <!-- Divisão por cores: reconstrói a grade com capítulos temporários —
+                                 blocos de 1 min do perfil de bitrate agrupados enquanto a cor
+                                 (verde/amarelo/vermelho) não muda -->
+                            <Button x:Name="BtnDivideByColor" Click="BtnDivideByColor_Click"
                                     Style="{StaticResource AccentButtonStyle}" HorizontalAlignment="Right" />
-                            <Button x:Name="BtnChaptersMenu" MinWidth="0" Padding="8,4" FontFamily="{ThemeResource SymbolThemeFontFamily}">
+                            <Button x:Name="BtnAddChapter" Click="BtnAddChapter_Click"
+                                    HorizontalAlignment="Right" />
+                            <!-- "Mais ...": menu com o Resetar Capítulos. A divisão por cores
+                                 (botão azul) já traz o modal de compressão — o antigo
+                                 "Definir por cortes" foi removido (pedido do dono, 28/11) -->
+                            <Button x:Name="BtnChaptersMenu" Padding="10,4">
                                 <Button.Flyout>
                                     <MenuFlyout>
                                         <MenuFlyoutItem x:Name="MenuResetChapters" Click="BtnResetChapters_Click" />
                                     </MenuFlyout>
                                 </Button.Flyout>
                             </Button>
-                            <Button x:Name="BtnAddChapter" Click="BtnAddChapter_Click"
-                                    HorizontalAlignment="Right" />
-                            <!-- Só na aba Calibragem -->
-                            <Button x:Name="BtnDeleteCalibration" Click="BtnDeleteCalibration_Click"
-                                    Visibility="Collapsed" HorizontalAlignment="Right" />
                         </StackPanel>
                     </Grid>
 
                     <!-- Preenche a altura restante; o scroll interno só aparece quando precisa.
-                         Duas abas paralelas: Capítulos (grade normal, base do arquivo final) e
-                         Calibragem (blocos por criticidade — nunca viram capítulos no final). -->
-                    <Pivot Grid.Row="4" x:Name="ChaptersPivot" SelectionChanged="ChaptersPivot_SelectionChanged" Margin="-24,0,-24,0">
-                        <PivotItem x:Name="PivotChapters">
-                            <ListView x:Name="ChaptersList" SelectionMode="None"
-                                      CanReorderItems="True" AllowDrop="True">
-                                <ListView.ItemTemplate>
-                                <DataTemplate x:DataType="vm:ChapterItemViewModel">
-                                    <Grid Padding="6" ColumnSpacing="8" Background="Transparent">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="Auto" />
-                                            <ColumnDefinition Width="30" />
-                                            <ColumnDefinition Width="3*" />
-                                            <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="150" />
-                                            <ColumnDefinition Width="Auto" />
-                                            <ColumnDefinition Width="Auto" />
-                                            <ColumnDefinition Width="Auto" />
-                                        </Grid.ColumnDefinitions>
-                                        <CheckBox Grid.Column="0" MinWidth="0" IsChecked="{x:Bind Include, Mode=TwoWay}" VerticalAlignment="Center" />
-                                        <TextBlock Grid.Column="1" Text="{x:Bind Number, Mode=OneWay}" VerticalAlignment="Center" FontWeight="SemiBold" />
-                                        <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                                            <TextBlock Text="{x:Bind Title}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                                            <TextBlock Text="temp" FontSize="10" Foreground="Orange"
-                                                       VerticalAlignment="Center"
-                                                       Visibility="{x:Bind TemporaryVisibility, Mode=OneWay}"
-                                                       ToolTipService.ToolTip="Capítulo temporário: não vira capítulo no arquivo final" />
-                                        </StackPanel>
-                                        <TextBlock Grid.Column="3" Text="{x:Bind TimeRange, Mode=OneWay}" VerticalAlignment="Center" Foreground="Gray" FontSize="12" />
-                                        <TextBlock Grid.Column="4" Text="{x:Bind TargetLabel, Mode=OneWay}" VerticalAlignment="Center" />
-                                        <Button Grid.Column="5" MinWidth="0" Padding="6,2" Content="✎"
-                                                VerticalAlignment="Center" Click="EditChapter_Click" Tag="{x:Bind}"
-                                                ToolTipService.ToolTip="Editar capítulo" />
-                                        <Button Grid.Column="6" MinWidth="0" Padding="6,2" Content="✕" Margin="4,0,0,0"
-                                                VerticalAlignment="Center" Click="RemoveChapter_Click" Tag="{x:Bind}"
-                                                ToolTipService.ToolTip="Remover capítulo" />
-                                        <Grid Grid.Column="7" Width="22" VerticalAlignment="Center">
-                                            <!-- Parte já convertida na pasta: ✓ quando o tempo bate;
-                                                 ✗ vermelho quando existe mas NÃO bate (clique remove) -->
-                                            <FontIcon Glyph="&#xE73E;" Foreground="#1E8E3E" FontSize="14"
-                                                      VerticalAlignment="Center"
-                                                      Visibility="{x:Bind OkVisibility, Mode=OneWay}"
-                                                      ToolTipService.ToolTip="{x:Bind OkTooltip, Mode=OneWay}" />
-                                            <Button MinWidth="0" MinHeight="0" Padding="2" Background="Transparent"
-                                                    BorderThickness="0" VerticalAlignment="Center"
-                                                    Visibility="{x:Bind MismatchVisibility, Mode=OneWay}"
-                                                    Click="RemovePartFile_Click" Tag="{x:Bind}"
-                                                    ToolTipService.ToolTip="{x:Bind MismatchTooltip, Mode=OneWay}">
-                                                <Border Width="18" Height="18" CornerRadius="9" Background="#C5221F"
-                                                        VerticalAlignment="Center">
-                                                    <FontIcon Glyph="&#xE711;" Foreground="White" FontSize="9" />
-                                                </Border>
-                                            </Button>
-                                        </Grid>
+                         A Calibragem Automática (aba paralela) foi REMOVIDA — a divisão por
+                         cores reconstrói ESTA grade com capítulos temporários. -->
+                    <ListView Grid.Row="5" x:Name="ChaptersList" SelectionMode="None"
+                              CanReorderItems="True" AllowDrop="True" Margin="-24,0">
+                        <ListView.ItemTemplate>
+                            <DataTemplate x:DataType="vm:ChapterItemViewModel">
+                                <Grid Padding="6" ColumnSpacing="8" Background="Transparent">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="30" />
+                                        <ColumnDefinition Width="3*" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="150" />
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <CheckBox Grid.Column="0" MinWidth="0" IsChecked="{x:Bind Include, Mode=TwoWay}" VerticalAlignment="Center" />
+                                    <TextBlock Grid.Column="1" Text="{x:Bind Number, Mode=OneWay}" VerticalAlignment="Center" FontWeight="SemiBold" />
+                                    <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                        <TextBlock Text="{x:Bind Title}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                        <!-- média de bitrate REAL do vão do capítulo (curva), ao
+                                             lado do nome — aparece quando o perfil carregou -->
+                                        <TextBlock Text="{x:Bind KbpsLabel, Mode=OneWay}" FontSize="11" Foreground="Gray"
+                                                   VerticalAlignment="Center"
+                                                   Visibility="{x:Bind KbpsVisibility, Mode=OneWay}" />
+                                        <TextBlock Text="temp" FontSize="10" Foreground="Orange"
+                                                   VerticalAlignment="Center"
+                                                   Visibility="{x:Bind TemporaryVisibility, Mode=OneWay}"
+                                                   ToolTipService.ToolTip="Capítulo temporário: não vira capítulo no arquivo final" />
+                                    </StackPanel>
+                                    <TextBlock Grid.Column="3" Text="{x:Bind TimeRange, Mode=OneWay}" VerticalAlignment="Center" Foreground="Gray" FontSize="12" />
+                                    <TextBlock Grid.Column="4" Text="{x:Bind TargetLabel, Mode=OneWay}" VerticalAlignment="Center" />
+                                    <Button Grid.Column="5" MinWidth="0" Padding="6,2" Content="✎"
+                                            VerticalAlignment="Center" Click="EditChapter_Click" Tag="{x:Bind}"
+                                            ToolTipService.ToolTip="Editar capítulo" />
+                                    <Button Grid.Column="6" MinWidth="0" Padding="6,2" Content="✕" Margin="4,0,0,0"
+                                            VerticalAlignment="Center" Click="RemoveChapter_Click" Tag="{x:Bind}"
+                                            ToolTipService.ToolTip="Remover capítulo" />
+                                    <Grid Grid.Column="7" Width="22" VerticalAlignment="Center">
+                                        <!-- Parte já convertida na pasta: ✓ quando o tempo bate;
+                                             ✗ vermelho quando existe mas NÃO bate (clique remove) -->
+                                        <FontIcon Glyph="&#xE73E;" Foreground="#1E8E3E" FontSize="14"
+                                                  VerticalAlignment="Center"
+                                                  Visibility="{x:Bind OkVisibility, Mode=OneWay}"
+                                                  ToolTipService.ToolTip="{x:Bind OkTooltip, Mode=OneWay}" />
+                                        <Button MinWidth="0" MinHeight="0" Padding="2" Background="Transparent"
+                                                BorderThickness="0" VerticalAlignment="Center"
+                                                Visibility="{x:Bind MismatchVisibility, Mode=OneWay}"
+                                                Click="RemovePartFile_Click" Tag="{x:Bind}"
+                                                ToolTipService.ToolTip="{x:Bind MismatchTooltip, Mode=OneWay}">
+                                            <Border Width="18" Height="18" CornerRadius="9" Background="#C5221F"
+                                                    VerticalAlignment="Center">
+                                                <FontIcon Glyph="&#xE711;" Foreground="White" FontSize="9" />
+                                            </Border>
+                                        </Button>
                                     </Grid>
-                                </DataTemplate>
-                                </ListView.ItemTemplate>
-                            </ListView>
-                        </PivotItem>
-                        <PivotItem x:Name="PivotCalibration" IsEnabled="False">
-                            <!-- Mesma grade, mesma template: os blocos da calibragem se comportam
-                                 como os capítulos (checkbox/✎/✕/✓✗) — só nascem da análise -->
-                            <ListView x:Name="CalibrationList" SelectionMode="None">
-                                <ListView.ItemTemplate>
-                                <DataTemplate x:DataType="vm:ChapterItemViewModel">
-                                    <Grid Padding="6" ColumnSpacing="8" Background="Transparent">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="Auto" />
-                                            <ColumnDefinition Width="30" />
-                                            <ColumnDefinition Width="3*" />
-                                            <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="150" />
-                                            <ColumnDefinition Width="Auto" />
-                                            <ColumnDefinition Width="Auto" />
-                                            <ColumnDefinition Width="Auto" />
-                                        </Grid.ColumnDefinitions>
-                                        <CheckBox Grid.Column="0" MinWidth="0" IsChecked="{x:Bind Include, Mode=TwoWay}" VerticalAlignment="Center" />
-                                        <TextBlock Grid.Column="1" Text="{x:Bind Number, Mode=OneWay}" VerticalAlignment="Center" FontWeight="SemiBold" />
-                                        <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                                            <TextBlock Text="{x:Bind Title}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                                            <TextBlock Text="CA" FontSize="10" Foreground="Orange"
-                                                       VerticalAlignment="Center"
-                                                       ToolTipService.ToolTip="Bloco da Calibragem Automática: nunca vira capítulo no arquivo final" />
-                                        </StackPanel>
-                                        <TextBlock Grid.Column="3" Text="{x:Bind TimeRange, Mode=OneWay}" VerticalAlignment="Center" Foreground="Gray" FontSize="12" />
-                                        <TextBlock Grid.Column="4" Text="{x:Bind TargetLabel, Mode=OneWay}" VerticalAlignment="Center" />
-                                        <Button Grid.Column="5" MinWidth="0" Padding="6,2" Content="✎"
-                                                VerticalAlignment="Center" Click="EditChapter_Click" Tag="{x:Bind}"
-                                                ToolTipService.ToolTip="Editar capítulo" />
-                                        <Button Grid.Column="6" MinWidth="0" Padding="6,2" Content="✕" Margin="4,0,0,0"
-                                                VerticalAlignment="Center" Click="RemoveChapter_Click" Tag="{x:Bind}"
-                                                ToolTipService.ToolTip="Remover capítulo" />
-                                        <Grid Grid.Column="7" Width="22" VerticalAlignment="Center">
-                                            <FontIcon Glyph="&#xE73E;" Foreground="#1E8E3E" FontSize="14"
-                                                      VerticalAlignment="Center"
-                                                      Visibility="{x:Bind OkVisibility, Mode=OneWay}"
-                                                      ToolTipService.ToolTip="{x:Bind OkTooltip, Mode=OneWay}" />
-                                            <Button MinWidth="0" MinHeight="0" Padding="2" Background="Transparent"
-                                                    BorderThickness="0" VerticalAlignment="Center"
-                                                    Visibility="{x:Bind MismatchVisibility, Mode=OneWay}"
-                                                    Click="RemovePartFile_Click" Tag="{x:Bind}"
-                                                    ToolTipService.ToolTip="{x:Bind MismatchTooltip, Mode=OneWay}">
-                                                <Border Width="18" Height="18" CornerRadius="9" Background="#C5221F"
-                                                        VerticalAlignment="Center">
-                                                    <FontIcon Glyph="&#xE711;" Foreground="White" FontSize="9" />
-                                                </Border>
-                                            </Button>
-                                        </Grid>
-                                    </Grid>
-                                </DataTemplate>
-                                </ListView.ItemTemplate>
-                            </ListView>
-                        </PivotItem>
-                    </Pivot>
+                                </Grid>
+                            </DataTemplate>
+                        </ListView.ItemTemplate>
+                    </ListView>
                 </Grid>
 
                 <!-- Rodapé da seção: sempre visível -->

@@ -219,6 +219,18 @@ public class EncodeService : Queueing.IEncodeStage
             "--encoder-preset", Math.Clamp(cfg.Preset, 1, 13).ToString(CultureInfo.InvariantCulture),
         };
 
+        // Capítulos ordenados: fps CFR único para todas as partes (teste 14/10/2026 — sem
+        // isso a trilha única do merge salta de fps entre arquivos e o player congela).
+        // HB aceita o decimal com precisão completa e devolve a fração exata (24000/1001).
+        if (!string.IsNullOrEmpty(item.FpsRatio))
+        {
+            // alvo implausível (> 61fps = cabeçalho quebrado, ex.: avg 125/1 de mux antigo)
+            // não vira referência de taxa
+            var fps = ParseFpsRatio(item.FpsRatio);
+            if (fps is > 0 and <= 61)
+                args.AddRange(["--rate", fps.ToString("0.################", CultureInfo.InvariantCulture)]);
+        }
+
         var multiPass = false;
         if (cfg.UseConstantQuality)
         {
@@ -236,8 +248,19 @@ public class EncodeService : Queueing.IEncodeStage
             }
         }
 
-        // Áudio: 1ª trilha → AAC 160k (mesma regra do caminho ffmpeg)
-        args.AddRange(["--audio", "1", "--aencoder", "av_aac", "--ab", "160"]);
+        // Áudio: TODAS as trilhas → AAC com bitrate pela canalidade (mono 64k, estéreo 128k,
+        // 5.1+ 240k), mesma regra do caminho ffmpeg. Sem sondagem, 1ª trilha a 160k.
+        if (item.AudioChannels is { Count: > 0 })
+        {
+            var tracks = string.Join(",", Enumerable.Range(1, item.AudioChannels.Count));
+            var bitrates = string.Join(",", item.AudioChannels.Select(c =>
+                AudioBitrateFor(c).ToString(CultureInfo.InvariantCulture)));
+            args.AddRange(["--audio", tracks, "--aencoder", "av_aac", "--ab", bitrates]);
+        }
+        else
+        {
+            args.AddRange(["--audio", "1", "--aencoder", "av_aac", "--ab", "160"]);
+        }
 
         return (args, multiPass);
     }
@@ -430,6 +453,36 @@ public class EncodeService : Queueing.IEncodeStage
             "-c:a", "aac", "-b:a", "160k",
             outputPath,
         ];
+    }
+
+    /// <summary>Args da SEGUNDA PASSADA do merge — legendas da MÍDIA ORIGINAL no arquivo
+    /// final (pedido do dono 29/11: o encode leva só vídeo+áudio e o merge juntava as partes
+    /// sem legendas). Stream copy: o final já mesclado entra inteiro (vídeo, áudio e os
+    /// capítulos do mkvmerge) e cada fonte de origem entra com TODAS as faixas de legenda
+    /// (`N:s?`) + attachments/fontes (`N:t?`), SEM cortar a legenda em pedaços — assim
+    /// posições (estilos ASS) e descrições (nome/idioma de cada faixa) vêm ilesas.
+    /// <paramref name="offsets"/> = início VIRTUAL do trecho − corte da parte: 0 nos
+    /// episódios comuns (a linha do tempo virtual É a original) e nos ordenados desloca as
+    /// legendas de cada linkado para o lugar certo do arquivo final (-itsoffset).</summary>
+    public static string[] BuildSubtitlePassArgs(
+        string finalPath, string outputPath, IReadOnlyList<(string Source, double Offset)> sources)
+    {
+        var args = new List<string> { "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", finalPath };
+        // TODOS os -i (e seus -itsoffset) primeiro; -map é opção de SAÍDA — se vier antes de
+        // um -i o ffmpeg o aplica ao input e MORRE ("Option map cannot be applied to input
+        // url …": 5 finais de 29/11 nasceram sem legendas por isso, visto no crash.log)
+        for (var i = 0; i < sources.Count; i++)
+        {
+            var (source, offset) = sources[i];
+            args.AddRange(["-itsoffset", offset.ToString("0.##########", CultureInfo.InvariantCulture)]);
+            args.Add("-i");
+            args.Add(source);
+        }
+        args.AddRange(["-map", "0"]);
+        for (var i = 0; i < sources.Count; i++)
+            args.AddRange(["-map", $"{i + 1}:s?", "-map", $"{i + 1}:t?"]);
+        args.AddRange(["-c", "copy", outputPath]);
+        return [.. args];
     }
 
     /// <summary>RAM física estimada por processo do SvtAv1EncApp em 1080p (2-pass VBR,
@@ -834,7 +887,11 @@ public class EncodeService : Queueing.IEncodeStage
         // Motor primário: HandBrakeCLI (os 4 codecs AV1 — é o que o script original usava
         // e o wrapper dele aplica defaults melhores). cudaGpu não se aplica: o HB não
         // expõe seleção de placa; o paralelismo por workers continua via processos.
-        if (_handBrakeCli is not null)
+        // EXCEÇÃO — capítulos ordenados (FpsRatio setado): o --rate do HB se mostrou
+        // instável nesses fontes VFR/telecine (cabeçalho "20/1" com vídeo truncado no
+        // multipass; passthrough VFR ~40fps em 29.97 híbrido) e esse é o ÚNICO job que
+        // exige trilha CFR uniforme — vai pelo ffmpeg, onde -fps_mode cfr -r é explícito.
+        if (_handBrakeCli is not null && string.IsNullOrEmpty(item.FpsRatio))
         {
             var (hbArgs, _) = BuildHandBrakeArgs(cfg, kbps, sourcePath, item, outputPath);
             await RunHandBrakeAsync(hbArgs, ct, progress, duration).ConfigureAwait(false);
@@ -901,10 +958,41 @@ public class EncodeService : Queueing.IEncodeStage
     private static IProgress<EncodeProgress>? WithPass(IProgress<EncodeProgress>? progress, int pass, bool zeroOutTime = false) =>
         progress is null || pass == 0 ? progress : new PassTag(progress, pass, zeroOutTime);
 
-    /// <summary>Referência leve a um trecho (evita depender da entidade EF aqui).</summary>
-    public record JobItemRef(double StartSeconds, double EndSeconds, int TargetKbps);
+    /// <summary>Referência leve a um trecho (evita depender da entidade EF aqui).
+    /// AudioChannels = canalidades das trilhas de áudio DO ARQUIVO DE ORIGEM do trecho, na
+    /// ordem — define o bitrate AAC de cada uma (regra do dono: mono 64k, estéreo 128k,
+    /// 5.1+ 240k; null/vazio = comportamento antigo, 1ª trilha a 160k). FpsRatio não vazio
+    /// = normaliza o vídeo para CFR nessa fração (jobs com capítulos ordenados: as partes
+    /// vêm de arquivos com fps diferentes e o merge exige trilha uniforme).</summary>
+    public record JobItemRef(
+        double StartSeconds, double EndSeconds, int TargetKbps,
+        IReadOnlyList<int>? AudioChannels = null, string FpsRatio = "");
 
-    private static string[] BuildArgs(
+    /// <summary>Bitrate AAC pela canalidade da trilha (regra do dono, 14/10/2026):
+    /// mono 64k, estéreo 128k, 3 canais ou mais 240k.</summary>
+    public static int AudioBitrateFor(int channels) => channels switch
+    {
+        1 => 64,
+        2 => 128,
+        _ => 240,
+    };
+
+    /// <summary>"24000/1001" → 23.976…; 0 quando ilegível.</summary>
+    private static double ParseFpsRatio(string ratio)
+    {
+        var parts = ratio.Split('/');
+        if (!double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var num))
+            return 0;
+        if (parts.Length == 1)
+            return num;
+        if (!double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var den) || den == 0)
+            return 0;
+        return num / den;
+    }
+
+    /// <summary>Internal para os testes (InternalsVisibleTo) — é a linha completa do ffmpeg
+    /// que o EncodePartAsync executa.</summary>
+    internal static string[] BuildArgs(
         string sourcePath, JobItemRef item, string? outputPath,
         IReadOnlyList<string> videoArgs, string passLogBase, int pass, IProgress<EncodeProgress>? progress, double duration)
     {
@@ -914,8 +1002,13 @@ public class EncodeService : Queueing.IEncodeStage
             "-ss", item.StartSeconds.ToString("0.###", CultureInfo.InvariantCulture),
             "-i", sourcePath,
             "-t", (item.EndSeconds - item.StartSeconds).ToString("0.###", CultureInfo.InvariantCulture),
-            "-map", "0:v:0", "-map", "0:a:0?",
+            "-map", "0:v:0",
         };
+        // O -map CUMULA no ffmpeg: ou mapeia TODAS as faixas de áudio (canalidades sondadas)
+        // ou só a primeira — nunca os dois, senão a faixa 1 sai duplicada na saída.
+        args.AddRange(item.AudioChannels is { Count: > 0 }
+            ? ["-map", "0:a"]
+            : ["-map", "0:a:0?"]);
 
         if (pass > 0)
         {
@@ -927,10 +1020,29 @@ public class EncodeService : Queueing.IEncodeStage
         // o final recebe só os capítulos gerados na tela de Episódios).
         args.AddRange(["-map_chapters", "-1"]);
 
+        // Capítulos ordenados: partes de arquivos com fps diferentes viram UMA trilha no
+        // merge — tudo CFR no fps do episódio, senão o player congela na troca de taxa.
+        // Alvo implausível (> 61fps) não vira referência de taxa.
+        if (!string.IsNullOrEmpty(item.FpsRatio) && ParseFpsRatio(item.FpsRatio) is > 0 and <= 61)
+            args.AddRange(["-fps_mode", "cfr", "-r", item.FpsRatio]);
+
         args.AddRange(videoArgs);
-        // Áudio re-encodado em AAC 160k (como no script original): stream-copy quebra o corte
-        // -t/-ss (o áudio copiado estoura a duração da parte e desalinha os capítulos).
-        args.AddRange(["-c:a", "aac", "-b:a", "160k"]);
+        // Áudio re-encodado em AAC (stream-copy quebra o corte -t/-ss: o áudio copiado
+        // estoura a duração da parte e desalinha os capítulos). Com canalidades sondadas,
+        // TODAS as trilhas vão com bitrate pela canalidade (mono 64k, estéreo 128k, 5.1+ 240k).
+        args.AddRange(["-c:a", "aac"]);
+        if (item.AudioChannels is { Count: > 0 })
+        {
+            for (var i = 0; i < item.AudioChannels.Count; i++)
+            {
+                args.AddRange(["-b:a:" + i.ToString(CultureInfo.InvariantCulture),
+                    $"{AudioBitrateFor(item.AudioChannels[i])}k"]);
+            }
+        }
+        else
+        {
+            args.AddRange(["-b:a", "160k"]);
+        }
 
         // IMPORTANTE: no ffmpeg as opções valem para o PRÓXIMO arquivo da linha — a saída
         // tem que vir SEMPRE POR ÚLTIMO. Antes, o pass 1 terminava em "-f null NUL" ANTES

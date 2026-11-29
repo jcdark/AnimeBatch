@@ -48,4 +48,25 @@ public class ProbeServiceTests
         Assert.Empty(info.SubtitleStreams);
         Assert.Empty(info.Chapters);
     }
+
+    [Theory]
+    [InlineData("125/1", "24000/1001", "24000/1001")] // mux antigo: avg mentiroso 125/1, real no r
+    [InlineData("24000/1001", "125/1", "24000/1001")] // avg sã vence sempre
+    [InlineData("0/0", "30000/1001", "30000/1001")]   // avg 0/0 → cai no r
+    [InlineData("125/1", "125/1", "125/1")]           // dois quebrados: segue como veio (encode ignora > 61)
+    public void Parse_fps_plausivel_vence_cabecalho_mentiroso(string avg, string r, string expectedRatio)
+    {
+        var json = $$"""
+            {
+              "streams": [
+                { "index": 0, "codec_type": "video", "width": 704, "height": 480,
+                  "avg_frame_rate": "{{avg}}", "r_frame_rate": "{{r}}" }
+              ],
+              "format": { "duration": "10.0" }
+            }
+            """;
+
+        var info = ProbeService.Parse(json, "x.mkv");
+        Assert.Equal(expectedRatio, info.FpsRatio);
+    }
 }

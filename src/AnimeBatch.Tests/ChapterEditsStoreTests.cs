@@ -124,4 +124,48 @@ public class ChapterEditsStoreTests : IDisposable
         Assert.Equal(0, loaded[0].Preset); // 0 = não informado → usa a config do codec
         Assert.Equal(0, loaded[0].Cq);
     }
+
+    [Fact]
+    public void Json_guarda_e_relê_sourcepath_e_cortes_do_capítulo_ordenado()
+    {
+        var src = @"D:\Animes\ep.mkv";
+        // linha do tempo VIRTUAL (0→88.272) com corte DENTRO do CLOP (0→88.272 é o próprio
+        // CLOP; o Episodio virtual 88.272→1354.128 corta 0→1265.856 do episódio, etc.)
+        _store.Save(src,
+        [
+            new ChapterEditRecord(1, "Opening", 0, 88.272, "Opening", 1500, true, false,
+                SourcePath: @"D:\Animes\CLOP.mkv", CutStartSeconds: 0, CutEndSeconds: 88.272),
+            new ChapterEditRecord(2, "Episodio", 88.272, 1354.128, "Episode", 500, true, false,
+                CutStartSeconds: 0, CutEndSeconds: 1265.856),
+        ]);
+
+        var loaded = _store.Load(src);
+        Assert.NotNull(loaded);
+        Assert.Equal(@"D:\Animes\CLOP.mkv", loaded[0].SourcePath);
+        Assert.Equal(88.272, loaded[1].StartSeconds);       // virtual persistido
+        Assert.Equal(0, loaded[1].CutStartSeconds);         // corte dentro do episódio
+        Assert.Equal(1265.856, loaded[1].CutEndSeconds);
+        Assert.Null(loaded[1].SourcePath);
+    }
+
+    [Fact]
+    public void Json_legado_sem_cortes_carrega_corte_igual_ao_tempo_virtual()
+    {
+        var src = @"G:\Dublados\ep2.mkv";
+        Directory.CreateDirectory(_dir);
+        File.WriteAllText(_store.PathFor(src), """
+            {
+              "SourceFile": "G:\\Dublados\\ep2.mkv",
+              "Chapters": [
+                { "Number": 1, "Title": "Tudo", "StartSeconds": 0, "EndSeconds": 60,
+                  "Class": "Episode", "TargetKbps": 500, "Include": true }
+              ]
+            }
+            """);
+
+        var loaded = _store.Load(src);
+        Assert.NotNull(loaded);
+        Assert.Null(loaded[0].CutStartSeconds);
+        Assert.Null(loaded[0].CutEndSeconds);
+    }
 }

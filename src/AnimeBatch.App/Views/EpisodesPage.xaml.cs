@@ -5,10 +5,16 @@ using AnimeBatch.Core.Queueing;
 using AnimeBatch.Core.Services;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.Globalization;
 using Windows.Storage.Pickers;
+using XamlLine = Microsoft.UI.Xaml.Shapes.Line;
+using XamlPolygon = Microsoft.UI.Xaml.Shapes.Polygon;
+using XamlPolyline = Microsoft.UI.Xaml.Shapes.Polyline;
+using XamlRectangle = Microsoft.UI.Xaml.Shapes.Rectangle;
 
 namespace AnimeBatch.App.Views;
 
@@ -28,11 +34,32 @@ public sealed partial class EpisodesPage : Page
     private readonly ObservableCollection<EpisodeViewModel> _episodes = [];
     private EpisodeViewModel? _selected;
     private NotifyCollectionChangedEventHandler? _chaptersChangedHandler;
-    private NotifyCollectionChangedEventHandler? _calibrationChangedHandler;
     private CodecEncodeConfig? _codecCfg;
     private string? _codecCfgFor;
     // keywords do episódio selecionado (vem da sonda) — classificação ao digitar nos modais
     private IReadOnlyList<KeywordRule> _keywords = [];
+
+    // Perfil de bitrate (gráfico da linha do tempo): curva + seleção por arrasto.
+    // A leitura é assíncrona e cancelável — trocar de episódio no meio cancela a leitura anterior.
+    private BitrateProfile? _bitrateProfile;
+    private CancellationTokenSource? _bitrateCts;
+    private (double Start, double End)? _bitrateSelection;
+    private bool _bitrateDragging;
+    private double _bitrateDragAnchor;
+    // geometria corrente do gráfico (recalculada a cada render) — os handlers de ponteiro usam
+    private double _plotLeft, _plotWidth, _plotTop, _plotHeight, _plotMaxKbps;
+    private XamlRectangle? _bitrateSelRect;
+    private XamlLine? _bitrateHoverLine;
+    private const double BitrateMinSelectionSeconds = 2.0;
+    // janela VISÍVEL da linha do tempo (zoom/pan): [viewStart, viewStart+viewSpan] em tempo
+    // virtual. Roda do mouse muda o span (ancorado no cursor); a barra de rolagem muda o
+    // início. Span mínimo de 20s é o que dá precisão de segundo p/ capítulos pequenos.
+    private double _viewStart;
+    private double _viewSpan;
+    private bool _barDragging;
+    private bool _barThumbPainted;
+    private double _barDragStartX, _barDragStartView;
+    private const double BitrateMinViewSeconds = 20.0;
 
     public EpisodesPage()
     {
@@ -48,11 +75,9 @@ public sealed partial class EpisodesPage : Page
         BtnPickFolder.Content = t.T("episodes.pickFolder");
         ChaptersHeader.Text = t.T("episodes.chapters");
         BtnAddChapter.Content = t.T("episodes.addChapter");
-        BtnCalibrate.Content = t.T("episodes.calibrate");
+        BtnDivideByColor.Content = t.T("episodes.divideByColor");
+        BtnChaptersMenu.Content = t.T("episodes.moreMenu");
         MenuResetChapters.Text = t.T("episodes.resetChapters");
-        BtnDeleteCalibration.Content = t.T("episodes.deleteCalibration");
-        PivotChapters.Header = t.T("episodes.chapters");
-        PivotCalibration.Header = t.T("episodes.calibrationTab");
         BtnEnqueue.Content = t.T("episodes.enqueue");
         CmbUpscaleNone.Content = t.T("episodes.upscaleNone");
         CmbUpscaleOnly.Content = t.T("episodes.upscaleOnly");
@@ -63,6 +88,8 @@ public sealed partial class EpisodesPage : Page
         CmbModelCugan.Content = t.T("episodes.modelCugan");
         CmbModelEsrgan.Content = t.T("episodes.modelEsrgan");
         CmbModelOnnx.Content = t.T("episodes.modelOnnx");
+        BitrateTitle.Text = t.T("episodes.bitrate.title");
+        BtnCreateTempChapter.Content = t.T("episodes.bitrate.createTemp");
         CmbVideoCodec.Header = t.T("episodes.codec");
         CmbVideoCodec.ItemsSource = VideoCodecOptions.Options.Select(o => o.Label).ToList();
         CmbVideoCodec.SelectedIndex = 1; // AV1 10bits SVT (qualidade de referência; NVENC fica a escolha manual)
@@ -103,6 +130,7 @@ public sealed partial class EpisodesPage : Page
         _episodes.Clear();
         SetDetailVisible(false);
         UpdateResetButton();
+        UpdateChapterButtons(); // sem episódio, os botões da row dos capítulos saem
 
         var files = Directory.EnumerateFiles(folder)
             .Where(f =>
@@ -151,19 +179,12 @@ public sealed partial class EpisodesPage : Page
         SetDetailVisible(true);
         MatchLabel.Text = "";
         EpisodeInfoLabel.Text = "";
-        // volta para a aba de Capítulos ao trocar de episódio
-        if (ChaptersPivot.SelectedIndex != 0)
-            ChaptersPivot.SelectedIndex = 0;
         // o botão de reset aparece logo (o arquivo de edição independe da sonda)
         ep.HasChapterEdits = AppServices.ChapterEdits.ExistsFor(ep.FullPath);
         UpdateResetButton();
+        UpdateChapterButtons();
         BindChapters(ep);
-        BindCalibration(ep);
-        UpdateTabButtons();
         _ = EvaluatePartFilesAsync(ep);
-        // a calibragem salva (calibracoes\{stem}-{hash}.json) também independe da sonda
-        Ui.Safe(async () => await LoadCalibrationAsync(ep),
-            ex => ShowStatus(InfoBarSeverity.Error, ep.FileName, ex.Message));
 
         if (AppServices.Probe is null)
         {
@@ -197,137 +218,15 @@ public sealed partial class EpisodesPage : Page
         _ = UpdateSizeEstimateAsync();
     }
 
-    // ---------- grade paralela da Calibragem Automática ----------
+    // ---------- grade de capítulos ----------
 
-    /// <summary>Aba da Calibragem está visível?</summary>
-    private bool CalibrationTabActive => ChaptersPivot?.SelectedIndex == 1;
-
-    private IEnumerable<ChapterItemViewModel> CalibrationItems() =>
-        CalibrationList.ItemsSource as IEnumerable<ChapterItemViewModel> ?? [];
-
-    /// <summary>Os itens da grade ATIVA (aba visível) — editais/estimativas seguem a aba.</summary>
-    private IEnumerable<ChapterItemViewModel> ActiveChapters() =>
-        CalibrationTabActive ? CalibrationItems() : Chapters();
-
-    private ObservableCollection<ChapterItemViewModel>? ActiveCollection() =>
-        CalibrationTabActive
-            ? CalibrationList.ItemsSource as ObservableCollection<ChapterItemViewModel>
-            : ChaptersList.ItemsSource as ObservableCollection<ChapterItemViewModel>;
-
-    /// <summary>Liga a coleção de calibragem do episódio à lista (mesmo esquema de renumeração
-    /// e reavaliação da grade normal — os NOMES das partes de calibragem também mudam).</summary>
-    private void BindCalibration(EpisodeViewModel ep)
+    /// <summary>Botões da row dos Capítulos só existem com episódio selecionado.</summary>
+    private void UpdateChapterButtons()
     {
-        if (_calibrationChangedHandler is not null && CalibrationList.ItemsSource is ObservableCollection<ChapterItemViewModel> oldCol)
-            oldCol.CollectionChanged -= _calibrationChangedHandler;
-
-        _calibrationChangedHandler = (_, _) =>
-        {
-            ResequenceCalibration();
-            _ = UpdateSizeEstimateAsync();
-            _ = EvaluatePartFilesAsync(ep); // reordenar renumera → os NOMES das partes mudam
-        };
-
-        CalibrationList.ItemsSource = ep.CalibrationChapters;
-        ep.CalibrationChapters.CollectionChanged += _calibrationChangedHandler;
-        ResequenceCalibration();
-    }
-
-    private void ResequenceCalibration()
-    {
-        var i = 1;
-        foreach (var chapter in CalibrationItems())
-            chapter.Number = i++;
-    }
-
-    /// <summary>Carrega a calibragem salva do episódio (calibracoes\). Sem arquivo, a grade
-    /// fica vazia e a aba desabilitada — o usuário calibra pelo botão.</summary>
-    private async Task LoadCalibrationAsync(EpisodeViewModel ep)
-    {
-        ep.CalibrationChapters.Clear();
-        var data = AppServices.Calibrations.Load(ep.FullPath);
-        if (data is null || data.Blocks.Count == 0)
-        {
-            ep.HasCalibration = false;
-        }
-        else
-        {
-            var kbpsByLevel = await LoadCalibrationKbpsAsync();
-            foreach (var b in data.Blocks)
-                ep.CalibrationChapters.Add(await CreateCalibrationVM(b, kbpsByLevel));
-            ep.HasCalibration = true;
-        }
-        UpdateTabButtons();
-    }
-
-    /// <summary>VM de um bloco de calibragem: título = nome do nível, alvo = kbps do bloco
-    /// (ou CQ com override) e SEMPRE temporário — nunca vira capítulo no arquivo final.</summary>
-    private async Task<ChapterItemViewModel> CreateCalibrationVM(CalibrationBlockRecord r, int?[] kbpsByLevel)
-    {
-        var level = CalibrationStore.ParseLevel(r.Level);
-        var cfg = await GetSelectedCodecConfigAsync();
-        var kbps = r.TargetKbps > 0 ? r.TargetKbps : kbpsByLevel[(int)level] ?? 0;
-        var chapter = new ChapterItemViewModel
-        {
-            Number = r.Number,
-            Title = LevelLabel(level),
-            TimeRange = $"{FormatTime(r.StartSeconds)} → {FormatTime(r.EndSeconds)}",
-            Class = BitrateClass.Episode,
-            Calibration = level,
-            TargetKbps = kbps,
-            TargetLabel = BuildLevelTargetLabel(level, kbps, r.Cq, cfg),
-            StartSeconds = r.StartSeconds,
-            EndSeconds = r.EndSeconds,
-            Include = r.Include,
-            IsTemporary = true,
-            Preset = r.Preset,
-            Cq = r.Cq,
-        };
-        HookChapter(chapter);
-        return chapter;
-    }
-
-    private string LevelLabel(CalibrationLevel level) => level switch
-    {
-        CalibrationLevel.VeryLow => AppServices.Localizer.T("calib.level.veryLow"),
-        CalibrationLevel.Low => AppServices.Localizer.T("calib.level.low"),
-        CalibrationLevel.High => AppServices.Localizer.T("calib.level.high"),
-        CalibrationLevel.VeryHigh => AppServices.Localizer.T("calib.level.veryHigh"),
-        _ => AppServices.Localizer.T("calib.level.normal"),
-    };
-
-    /// <summary>Rótulo do alvo do bloco: mesmo formato da grade normal, com o nome do nível.</summary>
-    private string BuildLevelTargetLabel(CalibrationLevel level, int kbps, int cq, CodecEncodeConfig cfg) =>
-        cfg.UseConstantQuality
-            ? cq > 0 ? $"{LevelLabel(level)} · CQ {cq}" : LevelLabel(level)
-            : $"{LevelLabel(level)} · {kbps} kbps";
-
-    /// <summary>Bitrates definidos em Configurações → Calibragem Automática, por nível
-    /// (índice = CalibrationLevel). null = não setado/inválido.</summary>
-    private static async Task<int?[]> LoadCalibrationKbpsAsync()
-    {
-        var keys = new[]
-        {
-            SettingsRepository.CalibrationVeryLowKbps,
-            SettingsRepository.CalibrationLowKbps,
-            SettingsRepository.CalibrationNormalKbps,
-            SettingsRepository.CalibrationHighKbps,
-            SettingsRepository.CalibrationVeryHighKbps,
-        };
-        var result = new int?[keys.Length];
-        for (var i = 0; i < keys.Length; i++)
-        {
-            var raw = await AppServices.Settings.GetAsync(keys[i]);
-            result[i] = int.TryParse(raw, out var v) && v > 0 ? v : null;
-        }
-        return result;
-    }
-
-    /// <summary>Bitrate do nível lido das settings quando o bloco não tem valor próprio.</summary>
-    private static async Task<int> LevelKbpsAsync(CalibrationLevel level)
-    {
-        var values = await LoadCalibrationKbpsAsync();
-        return values[(int)level] ?? 0;
+        var vis = _selected is not null ? Visibility.Visible : Visibility.Collapsed;
+        BtnDivideByColor.Visibility = vis;
+        BtnAddChapter.Visibility = vis;
+        BtnChaptersMenu.Visibility = vis;
     }
 
     /// <summary>Sufixo " - S01E02" para o cabeçalho dos detalhes; vazio sem tag no arquivo.</summary>
@@ -358,6 +257,7 @@ public sealed partial class EpisodesPage : Page
         }
 
         ep.Probed = info;
+        ep.Ordered = await ResolveOrderedAsync(ep);
         var keywords = await AppServices.Keywords.GetAllAsync();
         _keywords = keywords;
         var series = await AppServices.Series.FindByEpisodeAsync(ep.FileName);
@@ -386,12 +286,45 @@ public sealed partial class EpisodesPage : Page
 
         UpdateResetButton();
         await UpdateSizeEstimateAsync();
+        await RefreshTargetLabelsAsync(); // rótulo com kbps/CQ REAL do codec (não só a classe)
         StatusInfo.IsOpen = false;
+
+        // curva de bitrate: depende da grade (ordenados compõem da linha do tempo virtual)
+        _ = LoadBitrateProfileAsync(ep);
     }
 
     /// <summary>Origem da grade: grade editada salva (chapters-edits) VENCE os capítulos do
     /// vídeo — tempos, títulos, classes, marcação e bitrates por capítulo vêm do arquivo;
     /// sem edição salva, constrói da sonda com a classificação/bitrates da série.</summary>
+    /// <summary>Resolve os links de capítulos ordenados do episódio (null = arquivo comum).
+    /// Falha de resolução (arquivo linkado fora da pasta) vira InfoBar e a grade cai na
+    /// guarda de capítulo único — nunca na grade "torta" de capítulos achatados em 0.</summary>
+    private async Task<OrderedResolution?> ResolveOrderedAsync(EpisodeViewModel ep)
+    {
+        var t = AppServices.Localizer;
+        if (AppServices.OrderedChapters is null ||
+            !string.Equals(Path.GetExtension(ep.FullPath), ".mkv", StringComparison.OrdinalIgnoreCase) ||
+            ep.Probed is not { Chapters.Count: >= 2 })
+            return null;
+
+        try
+        {
+            var resolved = await AppServices.OrderedChapters.ResolveAsync(ep.FullPath);
+            if (resolved is { Failed: true } fail)
+                ShowStatus(InfoBarSeverity.Warning, ep.FileName,
+                    t.T("episodes.orderedMissing", fail.MissingChapter ?? ""));
+            else if (resolved is not null)
+                ShowStatus(InfoBarSeverity.Informational, ep.FileName, t.T("episodes.orderedResolved",
+                    resolved.Parts.Count(p => p.SourcePath is not null)));
+            return resolved;
+        }
+        catch (Exception ex)
+        {
+            ShowStatus(InfoBarSeverity.Error, ep.FileName, ex.Message);
+            return null;
+        }
+    }
+
     private async Task LoadChapterGridAsync(
         EpisodeViewModel ep, Series? series, EpisodeInfo info, IReadOnlyList<KeywordRule> keywords)
     {
@@ -400,7 +333,17 @@ public sealed partial class EpisodesPage : Page
         {
             foreach (var r in saved)
                 ep.Chapters.Add(CreateChapterVM(r, series));
+            ReattachOrderedCuts(ep);
             ep.HasChapterEdits = true;
+            return;
+        }
+
+        // Capítulos ordenados resolvidos: a grade vem do PLANO linkado e opera na linha do
+        // tempo VIRTUAL do arquivo final (Opening 0:00 → 1:28.272, Episódio 1:28.272 → …) —
+        // os cortes dentro de cada arquivo ficam nos campos Cut* da linha.
+        if (TryRebuildOrderedGrade(ep, keywords))
+        {
+            ep.HasChapterEdits = false;
             return;
         }
 
@@ -409,6 +352,90 @@ public sealed partial class EpisodesPage : Page
             ep.Chapters.Add(CreateChapterVM(r.Number, r.Title, r.StartSeconds, r.EndSeconds, series, keywords));
         ep.HasChapterEdits = false;
         await Task.CompletedTask;
+    }
+
+    /// <summary>Reconstrói a grade do PLANO ordenado (linha do tempo virtual do arquivo
+    /// final, cortes nos campos Cut*). false = o episódio não tem plano resolvido.</summary>
+    private bool TryRebuildOrderedGrade(EpisodeViewModel ep, IReadOnlyList<KeywordRule> keywords)
+    {
+        if (ep.Ordered is not { Failed: false } ord)
+            return false;
+
+        var virtualStart = 0.0;
+        var n = 1;
+        foreach (var p in ord.Parts)
+        {
+            var virtualEnd = virtualStart + p.DurationSeconds;
+            var cls = ChapterService.Classify(p.Title, keywords);
+            ep.Chapters.Add(CreateOrderedChapterVM(n++, p, virtualStart, virtualEnd, cls, KbpsFor(cls, ep.Series)));
+            virtualStart = virtualEnd;
+        }
+        return true;
+    }
+
+    /// <summary>JSONs de grade salvos sem os cortes por arquivo (grades comuns, ou a janela
+    /// curta do primeiro build 0.66, que só gravava cortes das linhas com SourcePath) caem no
+    /// fallback "corte = tempo virtual" — ERRADO nas linhas do próprio episódio de uma grade
+    /// ordenada (offset ≠ 0: gerava -ss 88.271/-ss 1443.417 num arquivo de 1296,5s). Reanexa
+    /// o corte do PLANO pelas chaves (Título, SourcePath), mantendo o offset invariante: o
+    /// tempo virtual da linha (editável) vence, o corte o acompanha na mesma medida.</summary>
+    private void ReattachOrderedCuts(EpisodeViewModel ep)
+    {
+        if (ep.Ordered is not { Failed: false } ord)
+            return;
+
+        var planStart = 0.0;
+        foreach (var p in ord.Parts)
+        {
+            var planVirtualStart = planStart;
+            planStart += p.DurationSeconds;
+            var planOffset = planVirtualStart - p.StartSeconds;
+
+            foreach (var c in ep.Chapters)
+            {
+                // linha já tem corte próprio persistido (≠ virtual) → não mexe
+                if (c.Title != p.Title || c.SourcePath != p.SourcePath ||
+                    c.CutStartSeconds != c.StartSeconds || c.CutEndSeconds != c.EndSeconds)
+                    continue;
+
+                c.CutStartSeconds = c.StartSeconds - planOffset;
+                c.CutEndSeconds = c.CutStartSeconds + (c.EndSeconds - c.StartSeconds);
+            }
+        }
+    }
+
+    /// <summary>Nomes das partes que a grade PÓS-RESET vai usar (ordenada quando resolvida;
+    /// BuildRanges da sonda no caso comum) — define o que é órfão no disco.</summary>
+    private IEnumerable<string> GradeNamesAfterReset(EpisodeViewModel ep, EpisodeInfo info, string baseName)
+    {
+        if (ep.Ordered is { Failed: false } ord)
+            return ord.Parts.Select((p, i) => JobPaths.PartFileName(i + 1, p.Title, baseName));
+        return AppServices.Chapters.BuildRanges(info.Chapters, info.DurationSeconds)
+            .Select(r => JobPaths.PartFileName(r.Number, r.Title, baseName));
+    }
+
+    /// <summary>Linha da grade para uma parte de capítulo ordenado. StartSeconds/EndSeconds
+    /// são os tempos VIRTUAIS no arquivo final; CutStart/CutEnd guardam o corte dentro do
+    /// arquivo de origem (SourcePath).</summary>
+    private ChapterItemViewModel CreateOrderedChapterVM(
+        int number, OrderedPart p, double virtualStart, double virtualEnd, BitrateClass cls, int kbps)
+    {
+        var chapter = new ChapterItemViewModel
+        {
+            Number = number,
+            Title = p.Title,
+            TimeRange = $"{FormatTime(virtualStart)} → {FormatTime(virtualEnd)}",
+            Class = cls,
+            TargetKbps = kbps,
+            TargetLabel = ClassLabel(cls),
+            StartSeconds = virtualStart,
+            EndSeconds = virtualEnd,
+            SourcePath = p.SourcePath,
+            CutStartSeconds = p.StartSeconds,
+            CutEndSeconds = p.EndSeconds,
+        };
+        HookChapter(chapter);
+        return chapter;
     }
 
     private ChapterItemViewModel CreateChapterVM(ChapterEditRecord r, Series? series)
@@ -429,43 +456,17 @@ public sealed partial class EpisodesPage : Page
             IsTemporary = r.IsTemporary,
             Preset = r.Preset,
             Cq = r.Cq,
+            SourcePath = r.SourcePath,
+            CutStartSeconds = r.CutStartSeconds ?? r.StartSeconds,
+            CutEndSeconds = r.CutEndSeconds ?? r.EndSeconds,
         };
         HookChapter(chapter);
         return chapter;
     }
 
-    /// <summary>"Resetar Capítulos" vive no menu ⋯ e só fica habilitado com grade editada salva.</summary>
+    /// <summary>"Resetar Capítulos" vive no menu "Mais ..." e só fica habilitado com grade editada salva.</summary>
     private void UpdateResetButton() =>
         MenuResetChapters.IsEnabled = _selected?.HasChapterEdits == true;
-
-    /// <summary>Botões que trocam conforme a aba ativa: na Calibragem, "Adicionar capítulo"
-    /// e o menu de reset saem e entra o "Excluir Calibragem"; a aba em si só habilita com
-    /// calibragem salva para o episódio.</summary>
-    private void UpdateTabButtons()
-    {
-        var hasEpisode = _selected is not null;
-        PivotCalibration.IsEnabled = hasEpisode && _selected!.HasCalibration;
-        if (ChaptersPivot.SelectedIndex == 1 && (PivotCalibration is null || !PivotCalibration.IsEnabled))
-            ChaptersPivot.SelectedIndex = 0;
-
-        var cal = CalibrationTabActive;
-        var vis = cal ? Visibility.Collapsed : Visibility.Visible;
-        BtnCalibrate.Visibility = hasEpisode ? Visibility.Visible : Visibility.Collapsed;
-        BtnChaptersMenu.Visibility = vis;
-        BtnAddChapter.Visibility = vis;
-        MenuResetChapters.IsEnabled = _selected?.HasChapterEdits == true;
-        BtnDeleteCalibration.Visibility = cal && _selected?.HasCalibration == true
-            ? Visibility.Visible
-            : Visibility.Collapsed;
-    }
-
-    private void ChaptersPivot_SelectionChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (ChaptersPivot is null || BtnCalibrate is null)
-            return; // disparo durante o parse do XAML
-        UpdateTabButtons();
-        _ = UpdateSizeEstimateAsync(); // estimativa segue a grade da aba ativa
-    }
 
     /// <summary>Grava a grade atual como edição do episódio (chamado ao adicionar/editar/
     /// remover capítulo). Grade vazia apaga a edição — volta ao comportamento original.</summary>
@@ -483,10 +484,13 @@ public sealed partial class EpisodesPage : Page
             }
             else
             {
+                // cortes de TODAS as linhas: nas grades ordenadas as linhas do PRÓPRIO
+                // episódio têm offset ≠ 0 (corte ≠ tempo virtual) — gravar null nelas
+                // fazia o reload cair em "corte = virtual" e gerar -ss além do fim do arquivo
                 AppServices.ChapterEdits.Save(ep.FullPath, [.. ep.Chapters.Select(c =>
                     new ChapterEditRecord(c.Number, c.Title, c.StartSeconds, c.EndSeconds,
                         ChapterEditsStore.FormatClass(c.Class), c.TargetKbps, c.Include, c.IsTemporary,
-                        c.Preset, c.Cq))]);
+                        c.Preset, c.Cq, c.SourcePath, c.CutStartSeconds, c.CutEndSeconds))]);
                 ep.HasChapterEdits = true;
             }
             UpdateResetButton();
@@ -511,8 +515,7 @@ public sealed partial class EpisodesPage : Page
         {
             var current = Chapters().Select(c =>
                 JobPaths.PartFileName(c.Number, c.Title, baseName)).ToHashSet(StringComparer.Ordinal);
-            var after = AppServices.Chapters.BuildRanges(infoPre.Chapters, infoPre.DurationSeconds)
-                .Select(r => JobPaths.PartFileName(r.Number, r.Title, baseName));
+            var after = GradeNamesAfterReset(ep, infoPre, baseName);
             orphans = [.. current.Except(after)
                 .Select(f => Path.Combine(workDir, f))
                 .Where(File.Exists)];
@@ -556,10 +559,15 @@ public sealed partial class EpisodesPage : Page
         {
             var keywords = await AppServices.Keywords.GetAllAsync();
             ep.Chapters.Clear();
-            var ranges = AppServices.Chapters.BuildRanges(info.Chapters, info.DurationSeconds);
-            foreach (var r in ranges)
-                ep.Chapters.Add(CreateChapterVM(r.Number, r.Title, r.StartSeconds, r.EndSeconds, ep.Series, keywords));
+            if (!TryRebuildOrderedGrade(ep, keywords))
+            {
+                var ranges = AppServices.Chapters.BuildRanges(info.Chapters, info.DurationSeconds);
+                foreach (var r in ranges)
+                    ep.Chapters.Add(CreateChapterVM(r.Number, r.Title, r.StartSeconds, r.EndSeconds, ep.Series, keywords));
+            }
             ResequenceChapters();
+            await RefreshTargetLabelsAsync();
+            UpdateChapterKbpsLabels();
 
             // os itens da grade editada que sumiram levam seus arquivos junto
             foreach (var f in orphans)
@@ -576,231 +584,6 @@ public sealed partial class EpisodesPage : Page
             }
             await UpdateSizeEstimateAsync();
         }, ex => ShowStatus(InfoBarSeverity.Error, ep.FileName, ex.Message));
-    }
-
-    // ---------- Calibragem Automática ----------
-
-    /// <summary>Grava a grade de calibragem atual do episódio (calibracoes\). Grade vazia
-    /// apaga o arquivo — de volta ao uso dos capítulos normais.</summary>
-    private void SaveCalibration(EpisodeViewModel? ep)
-    {
-        if (ep is null)
-            return;
-
-        try
-        {
-            if (ep.CalibrationChapters.Count == 0)
-            {
-                AppServices.Calibrations.Delete(ep.FullPath);
-                ep.HasCalibration = false;
-            }
-            else
-            {
-                AppServices.Calibrations.Save(ep.FullPath, CalibrationService.AnalysisKbps, [.. ep.CalibrationChapters.Select(c =>
-                    new CalibrationBlockRecord(c.Number, CalibrationStore.FormatLevel(c.Calibration ?? CalibrationLevel.Normal),
-                        c.StartSeconds, c.EndSeconds, c.TargetKbps, c.Include, c.Preset, c.Cq))]);
-                ep.HasCalibration = true;
-            }
-            UpdateTabButtons();
-        }
-        catch (Exception ex)
-        {
-            ShowStatus(InfoBarSeverity.Error, ep.FileName, ex.Message);
-        }
-    }
-
-    private async void BtnCalibrate_Click(object sender, RoutedEventArgs e)
-    {
-        if (_selected is not { } ep)
-            return;
-        var t = AppServices.Localizer;
-
-        // sem ffmpeg/ffprobe a análise não existe
-        if (AppServices.Probe is null || string.IsNullOrEmpty(AppServices.Tools.FfmpegPath) || string.IsNullOrEmpty(AppServices.Tools.FfprobePath))
-        {
-            ShowStatus(InfoBarSeverity.Error,
-                t.T("episodes.ffprobeMissingTitle"), t.T("episodes.ffprobeMissingMsg"));
-            return;
-        }
-
-        // os 5 bitrates de nível são OBRIGATÓRIOS (Configurações → Calibragem Automática)
-        var kbpsByLevel = await LoadCalibrationKbpsAsync();
-        if (kbpsByLevel.Any(v => v is null or <= 0))
-        {
-            await new ContentDialog
-            {
-                Title = t.T("episodes.calibrate"),
-                Content = t.T("episodes.calibrateMissing"),
-                CloseButtonText = t.T("episodes.addDialog.cancel"),
-                XamlRoot = this.XamlRoot,
-            }.ShowAsync();
-            return;
-        }
-
-        // a análise precisa da duração (probe em cache ao selecionar; aqui garante)
-        if (ep.Probed is null)
-            await ProbeEpisodeAsync(ep);
-        if (ep.Probed is not { } info || info.DurationSeconds <= 0)
-        {
-            ShowStatus(InfoBarSeverity.Error, ep.FileName, t.T("episodes.calibrateFailed"));
-            return;
-        }
-
-        // ---- modal de progresso (fechar = cancelar a análise) ----
-        var cts = new CancellationTokenSource();
-        var bar = new Microsoft.UI.Xaml.Controls.ProgressBar
-        {
-            Minimum = 0,
-            Maximum = 100,
-            IsIndeterminate = true,
-        };
-        var phase = new TextBlock
-        {
-            Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Gray),
-            TextWrapping = TextWrapping.Wrap,
-            Text = t.T("episodes.calibratePhaseEncode"),
-        };
-        var panel = new StackPanel { Spacing = 10, MinWidth = 380 };
-        panel.Children.Add(new TextBlock
-        {
-            Text = t.T("episodes.calibrateHint", CalibrationService.AnalysisKbps),
-            TextWrapping = TextWrapping.Wrap,
-        });
-        panel.Children.Add(bar);
-        panel.Children.Add(phase);
-
-        var dialog = new ContentDialog
-        {
-            Title = t.T("episodes.calibrateTitle", ep.FileName),
-            Content = panel,
-            CloseButtonText = t.T("episodes.calibrateCancel"),
-            XamlRoot = this.XamlRoot,
-        };
-        dialog.Closed += (_, _) => cts.Cancel();
-
-        var service = new CalibrationService(AppServices.Tools.FfmpegPath!, AppServices.Tools.FfprobePath!);
-        var progress = new Progress<CalibrationProgress>(p =>
-        {
-            // primeira saída do ffmpeg marca o fim do indeterminado
-            bar.IsIndeterminate = false;
-            bar.Value = p.Percent;
-            phase.Text = p.Phase == "measure"
-                ? t.T("episodes.calibratePhaseMeasure")
-                : t.T("episodes.calibratePhaseEncode");
-        });
-
-        var analysis = Task.Run(() => service.AnalyzeAsync(ep.FullPath, info.DurationSeconds, progress, cts.Token));
-        _ = dialog.ShowAsync();
-
-        CalibrationResult result;
-        try
-        {
-            result = await analysis;
-        }
-        catch (Exception ex) when (ex is OperationCanceledException or InvalidOperationException)
-        {
-            dialog.Hide();
-            if (ex is not OperationCanceledException)
-                ShowStatus(InfoBarSeverity.Error, t.T("episodes.calibrate"), ex.Message);
-            return;
-        }
-        dialog.Hide();
-
-        // ---- monta a grade com o kbps de CADA nível vindo das settings ----
-        var cfg = await GetSelectedCodecConfigAsync();
-        ep.CalibrationChapters.Clear();
-        foreach (var b in result.Blocks)
-        {
-            var kbps = kbpsByLevel[(int)b.Level] ?? 0;
-            var chapter = new ChapterItemViewModel
-            {
-                Number = b.Number,
-                Title = LevelLabel(b.Level),
-                TimeRange = $"{FormatTime(b.StartSeconds)} → {FormatTime(b.EndSeconds)}",
-                Class = BitrateClass.Episode,
-                Calibration = b.Level,
-                TargetKbps = kbps,
-                TargetLabel = BuildLevelTargetLabel(b.Level, kbps, 0, cfg),
-                StartSeconds = b.StartSeconds,
-                EndSeconds = b.EndSeconds,
-                Include = true,
-                IsTemporary = true,
-            };
-            HookChapter(chapter);
-            ep.CalibrationChapters.Add(chapter);
-        }
-        SaveCalibration(ep);
-        ResequenceCalibration();
-        ChaptersPivot.SelectedIndex = 1; // vai direto para a aba da calibragem
-        UpdateTabButtons();
-        _ = EvaluatePartFilesAsync(ep);
-        ShowStatus(InfoBarSeverity.Success, t.T("episodes.calibrate"),
-            t.T("episodes.calibrateDone", result.Blocks.Count, (int)result.MinKbps, (int)result.MaxKbps));
-    }
-
-    /// <summary>"Excluir Calibragem": apaga o arquivo e (opcional, via checkbox) as partes
-    /// já convertidas da calibragem — de volta ao uso dos capítulos normais.</summary>
-    private async void BtnDeleteCalibration_Click(object sender, RoutedEventArgs e)
-    {
-        if (_selected is not { } ep || !ep.HasCalibration)
-            return;
-        var t = AppServices.Localizer;
-
-        var baseName = Path.GetFileNameWithoutExtension(ep.FullPath);
-        var workDir = JobPaths.WorkDirectory(AppServices.GetOutputDirectory(), baseName);
-        var partFiles = CalibrationItems()
-            .Select(c => Path.Combine(workDir, JobPaths.PartFileName(c.Number, c.Title, baseName)))
-            .Where(File.Exists)
-            .ToList();
-
-        var alsoDelete = new CheckBox { Content = t.T("episodes.deleteCalibrationFiles", partFiles.Count), IsChecked = partFiles.Count > 0 };
-        var content = new StackPanel { Spacing = 10 };
-        content.Children.Add(new TextBlock { Text = t.T("episodes.deleteCalibrationMsg"), TextWrapping = TextWrapping.Wrap });
-        if (partFiles.Count > 0)
-            content.Children.Add(alsoDelete);
-
-        var dialog = new ContentDialog
-        {
-            Title = t.T("episodes.deleteCalibration"),
-            Content = content,
-            PrimaryButtonText = t.T("episodes.partRemoveYes"),
-            CloseButtonText = t.T("episodes.addDialog.cancel"),
-            DefaultButton = ContentDialogButton.Primary,
-            XamlRoot = this.XamlRoot,
-        };
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary)
-            return;
-
-        try
-        {
-            AppServices.Calibrations.Delete(ep.FullPath);
-        }
-        catch (Exception ex)
-        {
-            ShowStatus(InfoBarSeverity.Error, ep.FileName, ex.Message);
-            return;
-        }
-
-        ep.CalibrationChapters.Clear();
-        ep.HasCalibration = false;
-        if (alsoDelete.IsChecked == true)
-        {
-            foreach (var f in partFiles)
-            {
-                try
-                {
-                    File.Delete(f);
-                    PartProbeCache.TryRemove(f.ToUpperInvariant(), out _);
-                }
-                catch (Exception ex)
-                {
-                    ShowStatus(InfoBarSeverity.Error, f, ex.Message);
-                }
-            }
-        }
-        ChaptersPivot.SelectedIndex = 0;
-        UpdateTabButtons();
-        _ = EvaluatePartFilesAsync(ep);
     }
 
     private ChapterItemViewModel CreateChapterVM(int number, string title, double start, double end, Series? series, IReadOnlyList<KeywordRule> keywords)
@@ -822,13 +605,22 @@ public sealed partial class EpisodesPage : Page
         return chapter;
     }
 
-    /// <summary>Marcas/desmarcas de "incluir" recalculam a estimativa de tamanho.</summary>
-    private void HookChapter(ChapterItemViewModel chapter) =>
+    /// <summary>Marcas/desmarcas de "incluir" recalculam a estimativa de tamanho. Aproveita
+    /// a criação para normalizar os tempos de corte: grades sem capítulo ordenado não setam
+    /// CutStart/CutEnd (== 0/0) e ficam com corte = tempo virtual.</summary>
+    private void HookChapter(ChapterItemViewModel chapter)
+    {
+        if (chapter.CutStartSeconds == 0 && chapter.CutEndSeconds == 0)
+        {
+            chapter.CutStartSeconds = chapter.StartSeconds;
+            chapter.CutEndSeconds = chapter.EndSeconds;
+        }
         chapter.PropertyChanged += (_, e) =>
         {
             if (e.PropertyName is nameof(ChapterItemViewModel.Include) or nameof(ChapterItemViewModel.TargetLabel))
                 _ = UpdateSizeEstimateAsync();
         };
+    }
 
     private static int KbpsFor(BitrateClass cls, Series? series) => cls switch
     {
@@ -867,13 +659,19 @@ public sealed partial class EpisodesPage : Page
         if (_selected?.Probed is null)
             return;
 
+        await RefreshTargetLabelsAsync();
+        await UpdateSizeEstimateAsync();
+    }
+
+    /// <summary>Reconstrói o rótulo da coluna de alvo de TODA a grade com a config corrente
+    /// do codec: kbps médio no modo taxa de bits ("Normal · 1000 kbps") ou CQ no modo
+    /// qualidade. Roda na criação da grade, ao trocar de codec e depois de editar — o valor
+    /// fica sempre visível e atualizado (pedido do dono).</summary>
+    private async Task RefreshTargetLabelsAsync()
+    {
         var cfg = await GetSelectedCodecConfigAsync();
         foreach (var c in Chapters())
             c.TargetLabel = BuildTargetLabel(c.Class, c.TargetKbps, c.Cq, cfg);
-        foreach (var c in CalibrationItems())
-            c.TargetLabel = BuildLevelTargetLabel(c.Calibration ?? CalibrationLevel.Normal, c.TargetKbps, c.Cq, cfg);
-
-        await UpdateSizeEstimateAsync();
     }
 
     /// <summary>Rótulo do alvo do capítulo: em CQ mostra o CQ (o do capítulo quando tem
@@ -960,14 +758,11 @@ public sealed partial class EpisodesPage : Page
 
     // ---------- edição de capítulos ----------
 
-    /// <summary>De qual grade o item faz parte (normal ou calibragem) — os ✎/✕ das duas
-    /// listas apontam para os mesmos handlers.</summary>
+    /// <summary>De qual grade o item faz parte — os ✎/✕ da lista apontam para os mesmos handlers.</summary>
     private ObservableCollection<ChapterItemViewModel>? FindOwningCollection(ChapterItemViewModel item)
     {
         if (ChaptersList.ItemsSource is ObservableCollection<ChapterItemViewModel> a && a.Contains(item))
             return a;
-        if (CalibrationList.ItemsSource is ObservableCollection<ChapterItemViewModel> b && b.Contains(item))
-            return b;
         return null;
     }
 
@@ -978,7 +773,6 @@ public sealed partial class EpisodesPage : Page
         var col = FindOwningCollection(item);
         if (col is null)
             return;
-        var isCalibration = ReferenceEquals(col, CalibrationList.ItemsSource);
 
         // capítulo com parte já encodeada no disco → excluir o arquivo junto (com
         // confirmação); os capítulos seguintes descem 1 número e suas partes renomeiam
@@ -1006,10 +800,7 @@ public sealed partial class EpisodesPage : Page
         // a remoção também persiste: sem isso o capítulo removido ressuscitaria
         // ao reabrir o episódio (a grade salva vence os capítulos do vídeo)
         RecomputeChapterEnds(_selected, [.. col]);
-        if (isCalibration)
-            SaveCalibration(_selected);
-        else
-            SaveChapterEdits(_selected);
+        SaveChapterEdits(_selected);
 
         if (hadFile)
         {
@@ -1026,12 +817,17 @@ public sealed partial class EpisodesPage : Page
         await SyncPartFileNamesAsync(_selected, before);
     }
 
-    /// <summary>Duração de referência da grade: a da sonda; sem sonda, o maior fim já conhecido
-    /// (fallback raro — a sonda roda ao selecionar o episódio).</summary>
-    private double EffectiveDuration(EpisodeViewModel ep) =>
-        ep.Probed is { } info && info.DurationSeconds > 0
-            ? info.DurationSeconds
-            : Chapters().LastOrDefault()?.EndSeconds ?? 0;
+    /// <summary>Duração de referência da grade: em episódios com capítulos ordenados é o
+    /// total VIRTUAL (soma das partes — a grade mostra o arquivo final, que dura mais que
+    /// o segmento físico); nos comuns, a da sonda; sem sonda, o maior fim já conhecido.</summary>
+    private double EffectiveDuration(EpisodeViewModel ep)
+    {
+        if (ep.Ordered is { Failed: false } ord)
+            return ord.Parts.Sum(p => p.DurationSeconds);
+        if (ep.Probed is { } info && info.DurationSeconds > 0)
+            return info.DurationSeconds;
+        return Chapters().LastOrDefault()?.EndSeconds ?? 0;
+    }
 
     /// <summary>Recalcula o FIM de todos os capítulos da grade: o usuário só informa o início —
     /// o final é o início do próximo (na linha do tempo) e o do último é a duração do vídeo.</summary>
@@ -1047,12 +843,1061 @@ public sealed partial class EpisodesPage : Page
         var ends = ChapterTimeline.DeriveEnds([.. chapters.Select(c => c.StartSeconds)], duration);
         for (var i = 0; i < chapters.Count; i++)
         {
-            chapters[i].EndSeconds = ends[i];
-            chapters[i].TimeRange = $"{FormatTime(chapters[i].StartSeconds)} → {FormatTime(ends[i])}";
+            var c = chapters[i];
+            // offset virtual→corte é INVARIANTE por linha (capítulos ordenados: mover a
+            // divisa no tempo virtual desloca o corte do lado de cada arquivo na mesma
+            // medida; grade comum: offset 0 e corte == tempo virtual)
+            var offset = c.StartSeconds - c.CutStartSeconds;
+            c.EndSeconds = ends[i];
+            c.CutStartSeconds = c.StartSeconds - offset;
+            c.CutEndSeconds = c.CutStartSeconds + (ends[i] - c.StartSeconds);
+            c.TimeRange = $"{FormatTime(c.StartSeconds)} → {FormatTime(ends[i])}";
         }
 
         // os tempos mudaram → o status ✓/✗ das partes no disco pode ter mudado
         _ = EvaluatePartFilesAsync(ep);
+        // a estimativa de tamanho corre no CollectionChanged (fins ainda velhos) —
+        // recomputa DEPOIS dos fins derivados; sem isso ela nasce errada na inserção
+        _ = UpdateSizeEstimateAsync();
+        // e o rótulo de média de bitrate ao lado do nome acompanha o novo vão
+        UpdateChapterKbpsLabels();
+        // as divisas desenhadas no gráfico de bitrate também
+        if (_bitrateProfile is not null)
+            RenderBitrateProfile();
+    }
+
+    // ---- Perfil de bitrate (gráfico da linha do tempo) ----
+
+    /// <summary>Lê os pacotes do episódio e monta a curva. Assíncrono e cancelável:
+    /// trocar de episódio no meio cancela a leitura anterior. Falha vira texto no painel,
+    /// nunca crash (a grade de capítulos segue usável sem o gráfico).</summary>
+    private async Task LoadBitrateProfileAsync(EpisodeViewModel ep)
+    {
+        _bitrateCts?.Cancel();
+        _bitrateCts?.Dispose();
+        _bitrateCts = new CancellationTokenSource();
+        var ct = _bitrateCts.Token;
+
+        _bitrateProfile = null;
+        _bitrateSelection = null;
+        _bitrateDragging = false;
+        BitrateChip.Visibility = Visibility.Collapsed;
+        BitrateCanvas.Children.Clear();
+        BitrateBands.Children.Clear();
+        BitrateBar.Visibility = Visibility.Collapsed;
+
+        if (AppServices.BitrateProfiles is null)
+        {
+            BitrateExpander.Visibility = Visibility.Collapsed;
+            return;
+        }
+        BitrateExpander.Visibility = Visibility.Visible;
+        BitrateSummary.Text = "";
+        BitrateStatus.Text = AppServices.Localizer.T("episodes.bitrate.loading");
+        BitrateStatus.Visibility = Visibility.Visible;
+
+        try
+        {
+            var profile = await BuildBitrateProfileAsync(ep, ct);
+            if (!ReferenceEquals(_selected, ep))
+                return; // trocou de episódio enquanto lia — o novo já disparou a carga dele
+            _bitrateProfile = profile;
+            // episódio novo = janela inteira de volta (zoom/pan não atravessam a seleção)
+            _viewStart = 0;
+            _viewSpan = Math.Max(0.001, profile.DurationSeconds);
+            SyncScrollBar();
+            BitrateStatus.Visibility = Visibility.Collapsed;
+            BitrateSummary.Text = AppServices.Localizer.T("episodes.bitrate.summary",
+                profile.MinKbps.ToString("0", CultureInfo.InvariantCulture),
+                profile.AverageKbps.ToString("0", CultureInfo.InvariantCulture),
+                profile.MaxKbps.ToString("0", CultureInfo.InvariantCulture));
+            RenderBitrateProfile();
+            UpdateChapterKbpsLabels(); // rótulo de média ao lado do nome de cada capítulo
+        }
+        catch (OperationCanceledException)
+        {
+            // cancelado pela troca de episódio
+        }
+        catch (Exception ex)
+        {
+            if (ReferenceEquals(_selected, ep))
+            {
+                BitrateStatus.Text = AppServices.Localizer.T("episodes.bitrate.error", ex.Message);
+                BitrateStatus.Visibility = Visibility.Visible;
+            }
+        }
+    }
+
+    /// <summary>Curva do episódio na linha do tempo VIRTUAL: arquivo comum lê os pacotes
+    /// dele mesmo; ordenado soma os pacotes de cada linha da grade (o corte dentro do
+    /// arquivo de origem) deslocados pelo offset virtual da linha — o mesmo arquivo
+    /// linkado (CLOP/CLED) é lido UMA vez graças ao cache do serviço.</summary>
+    private async Task<BitrateProfile> BuildBitrateProfileAsync(EpisodeViewModel ep, CancellationToken ct)
+    {
+        var duration = EffectiveDuration(ep);
+        var svc = AppServices.BitrateProfiles!;
+        if (ep.Ordered is { Failed: false } && ep.Chapters.Count > 0)
+        {
+            var virtualPackets = new List<VideoPacket>();
+            // snapshot ANTES do loop: a sonda de cada origem pausa o foreach por segundos
+            // (ffprobe) e edição da grade nesse meio-tempo quebrava a enumeração
+            // ("Collection was modified", exceção não observada no crash.log)
+            foreach (var row in ep.Chapters.ToList())
+            {
+                var packets = await svc.GetPacketsAsync(row.SourcePath ?? ep.FullPath, ct);
+                var offset = row.StartSeconds - row.CutStartSeconds;
+                foreach (var p in packets)
+                {
+                    if (p.PtsSeconds < row.CutStartSeconds || p.PtsSeconds >= row.CutEndSeconds)
+                        continue;
+                    virtualPackets.Add(new VideoPacket(p.PtsSeconds + offset, p.Bytes));
+                }
+            }
+            return new BitrateProfile(duration, BitrateProfileService.WindowSeconds,
+                BitrateProfileService.Aggregate(virtualPackets, duration));
+        }
+
+        var own = await svc.GetPacketsAsync(ep.FullPath, ct);
+        return new BitrateProfile(duration, BitrateProfileService.WindowSeconds,
+            BitrateProfileService.Aggregate(own, duration));
+    }
+
+    /// <summary>Prepara a geometria COMUM do gráfico e da barra colorida: canvas limpo, janela
+    /// visível (zoom/pan) re-clampada, área do plot e teto do eixo y. False = nada a desenhar
+    /// (sem perfil, painel ainda não medido, duração nula) — a barra já vem limpa nesse caso.</summary>
+    private bool TryLayoutBitratePlot()
+    {
+        BitrateCanvas.Children.Clear();
+        _bitrateSelRect = null;
+        _bitrateHoverLine = null;
+        BitrateBands.Children.Clear();
+        if (_bitrateProfile is null || _bitrateProfile.Windows.Count == 0 || _selected is null)
+            return false;
+
+        var w = BitrateCanvas.ActualWidth;
+        var h = BitrateCanvas.ActualHeight;
+        if (w < 60 || h < 40)
+            return false; // painel ainda não medido — SizeChanged chama de novo
+
+        var duration = EffectiveDuration(_selected);
+        if (duration <= 0)
+            return false;
+
+        // janela visível (zoom/pan) em tempo virtual — re-clampada por segurança
+        _viewSpan = Math.Clamp(_viewSpan, Math.Min(BitrateMinViewSeconds, duration), duration);
+        _viewStart = Math.Clamp(_viewStart, 0, Math.Max(0, duration - _viewSpan));
+
+        const double padL = 8, padR = 8, padT = 16, padB = 18;
+        _plotLeft = padL;
+        _plotWidth = Math.Max(10, w - padL - padR);
+        _plotTop = padT;
+        _plotHeight = Math.Max(10, h - padT - padB);
+        _plotMaxKbps = Math.Max(500, Math.Ceiling(_bitrateProfile.MaxKbps / 500.0) * 500);
+
+        // recorte no canvas: com zoom, shapes mapeiam pra fora da área visível
+        BitrateCanvas.Clip = new RectangleGeometry { Rect = new Windows.Foundation.Rect(0, 0, w, h) };
+        return true;
+    }
+
+    /// <summary>Desenha a curva no canvas com shapes XAML (sem Win2D/dependência nova):
+    /// área preenchida + linha, linha da média, réguas de tempo, divisas de capítulo da
+    /// grade (temporários em laranja), rótulo do pico e o trecho selecionado. A barra
+    /// colorida embaixo sai na MESMA janela e escala x (é parte do mesmo gráfico).</summary>
+    private void RenderBitrateProfile()
+    {
+        var canvas = BitrateCanvas;
+        if (!TryLayoutBitratePlot() || _bitrateProfile is not { } profile)
+            return;
+        var viewEnd = _viewStart + _viewSpan;
+
+        RenderBitrateBands(profile);
+
+        double X(double time) => _plotLeft + (time - _viewStart) / _viewSpan * _plotWidth;
+        double Y(double kbps) => _plotTop + (1.0 - Math.Min(kbps, _plotMaxKbps) / _plotMaxKbps) * _plotHeight;
+
+        var accent = AccentColor();
+        var grid = Windows.UI.Color.FromArgb(40, 128, 128, 128);
+        var tickColor = Windows.UI.Color.FromArgb(160, 128, 128, 128);
+        var baseY = Y(0);
+
+        // réguas de tempo: passo escolhido pra ~12 rótulos na JANELA visível —
+        // dar zoom torna o passo mais fino (5s, 10s, 30s…), é o que dá precisão
+        // para marcar capítulos pequenos
+        var tick = TickStep(_viewSpan);
+        var firstTick = Math.Ceiling((_viewStart + 0.01) / tick) * tick;
+        for (var time = firstTick; time <= viewEnd; time += tick)
+        {
+            var x = X(time);
+            canvas.Children.Add(ShapeLine(x, _plotTop, x, _plotTop + _plotHeight, grid, 1));
+            var label = new TextBlock { Text = FormatClockShort(time), FontSize = 10, Foreground = new SolidColorBrush(tickColor) };
+            Canvas.SetLeft(label, x - 18);
+            Canvas.SetTop(label, _plotTop + _plotHeight + 2);
+            canvas.Children.Add(label);
+        }
+
+        // linha da média (tracejada, amarela)
+        canvas.Children.Add(ShapeLine(_plotLeft, Y(profile.AverageKbps),
+            _plotLeft + _plotWidth, Y(profile.AverageKbps),
+            Windows.UI.Color.FromArgb(150, 255, 196, 0), 1, dash: [4, 3]));
+
+        // divisas de capítulo da grade no tempo VIRTUAL (temporários em laranja)
+        foreach (var row in Chapters())
+        {
+            if (row.StartSeconds <= 0.01 || row.StartSeconds < _viewStart || row.StartSeconds > viewEnd)
+                continue;
+            var color = row.IsTemporary
+                ? Windows.UI.Color.FromArgb(210, 255, 140, 0)
+                : Windows.UI.Color.FromArgb(130, accent.R, accent.G, accent.B);
+            var x = X(row.StartSeconds);
+            canvas.Children.Add(ShapeLine(x, _plotTop, x, _plotTop + _plotHeight, color, row.IsTemporary ? 1.4 : 1));
+        }
+
+        // PICOS marcados em VERMELHO no topo do gráfico (pedido do dono): cada janela da
+        // curva classificada como ALTO pela régua mín|média|pico ganha um traço vermelho —
+        // a MESMA classificação da barra colorida, agora visível dentro do gráfico
+        var peakRed = Windows.UI.Color.FromArgb(220, 205, 92, 92);
+        foreach (var win in profile.Windows)
+        {
+            if (BitrateProfileService.ClassifyBand(win.Kbps, profile.AverageKbps, profile.MaxKbps) != BitrateBandLevel.High
+                || win.End <= _viewStart || win.Start >= viewEnd)
+                continue;
+            var x1 = Math.Max(X(win.Start), _plotLeft);
+            var x2 = Math.Min(X(win.End), _plotLeft + _plotWidth);
+            var marca = new XamlRectangle
+            {
+                Fill = new SolidColorBrush(peakRed),
+                Height = 3,
+                Width = Math.Max(1, x2 - x1),
+            };
+            Canvas.SetLeft(marca, x1);
+            Canvas.SetTop(marca, _plotTop);
+            canvas.Children.Add(marca);
+        }
+
+        // curva: centros das janelas VISÍVEIS + pontos nas bordas da janela
+        // (com zoom a área cobre o vão inteiro, não para no primeiro/último centro)
+        var inView = new List<BitrateWindow>(profile.Windows.Count);
+        foreach (var win in profile.Windows)
+            if (win.End > _viewStart && win.Start < viewEnd)
+                inView.Add(win);
+        if (inView.Count == 0)
+            return;
+
+        var curve = new List<Windows.Foundation.Point>(inView.Count + 2);
+        curve.Add(new Windows.Foundation.Point(X(_viewStart), Y(inView[0].Kbps)));
+        foreach (var win in inView)
+            curve.Add(new Windows.Foundation.Point(X((win.Start + win.End) / 2), Y(win.Kbps)));
+        curve.Add(new Windows.Foundation.Point(X(viewEnd), Y(inView[^1].Kbps)));
+
+        var fill = new PointCollection();
+        fill.Add(new Windows.Foundation.Point(X(_viewStart), baseY));
+        foreach (var p in curve)
+            fill.Add(p);
+        fill.Add(new Windows.Foundation.Point(X(viewEnd), baseY));
+        canvas.Children.Add(new XamlPolygon
+        {
+            Points = fill,
+            Fill = new SolidColorBrush(Windows.UI.Color.FromArgb(60, accent.R, accent.G, accent.B)),
+        });
+        var curvePts = new PointCollection();
+        foreach (var p in curve)
+            curvePts.Add(p);
+        canvas.Children.Add(new XamlPolyline
+        {
+            Points = curvePts,
+            Stroke = new SolidColorBrush(accent),
+            StrokeThickness = 1.6,
+        });
+
+        // rótulo do pico no topo
+        var peak = profile.Windows.MaxBy(x => x.Kbps)!;
+        var peakLabel = new TextBlock
+        {
+            Text = AppServices.Localizer.T("episodes.bitrate.peak", peak.Kbps.ToString("0", CultureInfo.InvariantCulture)),
+            FontSize = 10,
+            Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(200, accent.R, accent.G, accent.B)),
+        };
+        Canvas.SetLeft(peakLabel, _plotLeft);
+        Canvas.SetTop(peakLabel, 0);
+        canvas.Children.Add(peakLabel);
+
+        // trecho selecionado persiste entre renders
+        if (_bitrateSelection is { } sel)
+            _bitrateSelRect = DrawSelectionRect(sel);
+    }
+
+    /// <summary>Barra colorida sob o gráfico — parte do MESMO gráfico: mesma janela visível
+    /// (zoom/pan) e mesma escala x, coluna a coluna com a curva. Os blocos são alinhados no
+    /// tempo (múltiplos do passo a partir de 0: ficam colados na curva quando a janela
+    /// desliza) e o passo afina com o zoom (<see cref="BitrateProfileService.BandSecondsFor"/>:
+    /// 1 minuto com o episódio inteiro na tela → 5 s, a janela da curva, no zoom máximo).
+    /// Cor pela régua mín/média/pico do cabeçalho, que é GLOBAL — um trecho vermelho continua
+    /// vermelho ao dar zoom. Chamar depois de <see cref="TryLayoutBitratePlot"/>.</summary>
+    private void RenderBitrateBands(BitrateProfile profile)
+    {
+        var bandsCanvas = BitrateBands;
+        if (bandsCanvas.ActualWidth < 60)
+            return; // painel ainda não medido — o SizeChanged re-renderiza tudo
+
+        var viewEnd = _viewStart + _viewSpan;
+        var step = BitrateProfileService.BandSecondsFor(_viewSpan, _plotWidth);
+        // respiro entre blocos, proporcional ao tamanho deles (1px no episódio inteiro)
+        var gap = Math.Clamp(step / _viewSpan * _plotWidth * 0.04, 1, 4);
+        var avg = profile.AverageKbps;
+        var max = profile.MaxKbps;
+
+        foreach (var band in BitrateProfileService.AggregateBands(profile, step))
+        {
+            if (band.End <= _viewStart || band.Start >= viewEnd)
+                continue; // fora da janela visível
+            // bloco cortado nas bordas da JANELA (não do bloco): a barra termina onde o
+            // gráfico termina e o pedaço que saiu da tela volta inteiro no pan
+            var from = Math.Max(band.Start, _viewStart);
+            var to = Math.Min(band.End, viewEnd);
+            var color = BitrateProfileService.ClassifyBand(band.Kbps, avg, max) switch
+            {
+                BitrateBandLevel.Low => Windows.UI.Color.FromArgb(230, 46, 139, 87),   // verde (SeaGreen)
+                BitrateBandLevel.Mid => Windows.UI.Color.FromArgb(230, 218, 165, 32),  // amarelo (Goldenrod)
+                _ => Windows.UI.Color.FromArgb(230, 205, 92, 92),                      // vermelho (IndianRed)
+            };
+            var block = new XamlRectangle
+            {
+                Fill = new SolidColorBrush(color),
+                Width = Math.Max(1, (to - from) / _viewSpan * _plotWidth - gap),
+                Height = 10,
+            };
+            Canvas.SetLeft(block, _plotLeft + (from - _viewStart) / _viewSpan * _plotWidth);
+            Canvas.SetTop(block, 0);
+            // tooltip do bloco: intervalo + média de kbps da faixa
+            ToolTipService.SetToolTip(block, AppServices.Localizer.T("episodes.bitrate.bandTooltip",
+                BandLabel(band.Start), BandLabel(band.End),
+                band.Kbps.ToString("0", CultureInfo.InvariantCulture)));
+            bandsCanvas.Children.Add(block);
+        }
+    }
+
+    /// <summary>Instante do bloco como m:ss com floor ("2:00", "2:05" nos blocos finos do
+    /// zoom, "24:34" no fim truncado pela duração — nunca estoura para :60).</summary>
+    private static string BandLabel(double seconds) =>
+        $"{(int)(seconds / 60)}:{(int)seconds % 60:00}";
+
+    private XamlRectangle DrawSelectionRect((double Start, double End) sel)
+    {
+        var rect = new XamlRectangle
+        {
+            Fill = new SolidColorBrush(Windows.UI.Color.FromArgb(50, 255, 140, 0)),
+            Stroke = new SolidColorBrush(Windows.UI.Color.FromArgb(220, 255, 140, 0)),
+            StrokeThickness = 1,
+        };
+        Canvas.SetLeft(rect, _plotLeft + (sel.Start - _viewStart) / _viewSpan * _plotWidth);
+        Canvas.SetTop(rect, _plotTop);
+        rect.Width = Math.Max(2, (sel.End - sel.Start) / _viewSpan * _plotWidth);
+        rect.Height = _plotHeight;
+        BitrateCanvas.Children.Add(rect);
+        return rect;
+    }
+
+    private static XamlLine ShapeLine(double x1, double y1, double x2, double y2,
+        Windows.UI.Color color, double thickness, double[]? dash = null)
+    {
+        var line = new XamlLine
+        {
+            X1 = x1, Y1 = y1, X2 = x2, Y2 = y2,
+            Stroke = new SolidColorBrush(color),
+            StrokeThickness = thickness,
+        };
+        if (dash is not null)
+        {
+            line.StrokeDashArray = new DoubleCollection();
+            foreach (var d in dash)
+                line.StrokeDashArray.Add(d);
+        }
+        return line;
+    }
+
+    private static Windows.UI.Color AccentColor()
+    {
+        try
+        {
+            return (Windows.UI.Color)Application.Current.Resources["SystemAccentColor"];
+        }
+        catch
+        {
+            return Microsoft.UI.Colors.SkyBlue;
+        }
+    }
+
+    private static double TickStep(double spanSeconds)
+    {
+        foreach (var s in new double[] { 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600 })
+            if (spanSeconds / s <= 12)
+                return s;
+        return 3600;
+    }
+
+    private static string FormatClockShort(double seconds)
+    {
+        var ts = TimeSpan.FromSeconds(seconds);
+        return ts.TotalHours >= 1 ? ts.ToString(@"h\:mm") : ts.ToString(@"m\:ss");
+    }
+
+    /// <summary>Tempo na posição x da área do plot — escala compartilhada pelo gráfico e pela
+    /// barra colorida (mesma janela de zoom, mesmo padding).</summary>
+    private double TimeAtX(double x) =>
+        Math.Clamp((x - _plotLeft) / Math.Max(1, _plotWidth), 0, 1) * _viewSpan + _viewStart;
+
+    private double TimeAtPointer(PointerRoutedEventArgs e) =>
+        TimeAtX(e.GetCurrentPoint(BitrateCanvas).Position.X);
+
+    private void BitrateCanvas_PointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        if (_bitrateProfile is null || _selected is null)
+            return;
+        var time = TimeAtPointer(e);
+        _bitrateDragging = true;
+        _bitrateDragAnchor = time;
+        _bitrateSelection = (time, time);
+        BitrateCanvas.CapturePointer(e.Pointer);
+        UpdateSelectionVisual();
+        e.Handled = true;
+    }
+
+    private void BitrateCanvas_PointerMoved(object sender, PointerRoutedEventArgs e)
+    {
+        if (_bitrateProfile is null || _selected is null)
+            return;
+        var time = TimeAtPointer(e);
+        UpdateHover(time, e.GetCurrentPoint(BitrateCanvas).Position);
+        if (_bitrateDragging)
+        {
+            _bitrateSelection = (Math.Min(_bitrateDragAnchor, time), Math.Max(_bitrateDragAnchor, time));
+            UpdateSelectionVisual();
+        }
+        e.Handled = true;
+    }
+
+    private void BitrateCanvas_PointerReleased(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_bitrateDragging)
+            return;
+        _bitrateDragging = false;
+        BitrateCanvas.ReleasePointerCapture(e.Pointer);
+        var time = TimeAtPointer(e);
+        _bitrateSelection = (Math.Min(_bitrateDragAnchor, time), Math.Max(_bitrateDragAnchor, time));
+        ShowSelectionChip();
+        e.Handled = true;
+    }
+
+    private void BitrateCanvas_PointerExited(object sender, PointerRoutedEventArgs e)
+    {
+        BitrateHover.Visibility = Visibility.Collapsed;
+        if (_bitrateHoverLine is not null)
+            _bitrateHoverLine.Visibility = Visibility.Collapsed;
+    }
+
+    private void BitrateCanvas_PointerCaptureLost(object sender, PointerRoutedEventArgs e) =>
+        _bitrateDragging = false;
+
+    /// <summary>Re-renderiza quando o gráfico OU a barra colorida mudam de tamanho (mesmo
+    /// Grid, mas cada um mede no seu momento — a barra pode chegar depois do primeiro render).</summary>
+    private void BitratePlot_SizeChanged(object sender, SizeChangedEventArgs e) =>
+        RenderBitrateProfile();
+
+    /// <summary>Zoom pela RODA do mouse, ancorado no ponto sob o cursor: o tempo embaixo
+    /// da ponta fica parado — é o que permite fechar no corte exato. O vão mínimo visível
+    /// (20 s) dá precisão de segundo para capítulos pequenos. Vale para o gráfico e para a
+    /// barra colorida (mesma escala x: a roda sobre ela aproxima o mesmo ponto da curva).</summary>
+    private void BitrateZoom_PointerWheelChanged(object sender, PointerRoutedEventArgs e)
+    {
+        if (_bitrateProfile is null || _selected is null)
+            return;
+        var duration = EffectiveDuration(_selected);
+        if (duration <= 0)
+            return;
+        var point = e.GetCurrentPoint((UIElement)sender);
+        var delta = point.Properties.MouseWheelDelta;
+        if (delta == 0)
+            return;
+
+        var anchor = TimeAtX(point.Position.X);
+        var newSpan = Math.Clamp(
+            delta > 0 ? _viewSpan / 1.25 : _viewSpan * 1.25,
+            Math.Min(BitrateMinViewSeconds, duration), duration);
+        var ratio = Math.Clamp((anchor - _viewStart) / Math.Max(0.001, _viewSpan), 0, 1);
+        _viewSpan = newSpan;
+        _viewStart = Math.Clamp(anchor - ratio * newSpan, 0, Math.Max(0, duration - newSpan));
+
+        SyncScrollBar();
+        RenderBitrateProfile();
+        e.Handled = true;
+    }
+
+    /// <summary>Espelha a janela visível na barra PRÓPRIA: o polegar ocupa a fração
+    /// _viewSpan/duration do trilho e o deslocamento esquerdo é o offset da janela.
+    /// Some quando a janela cobre o episódio todo (nada saiu da tela).</summary>
+    private void SyncScrollBar()
+    {
+        var duration = Math.Max(0.001, EffectiveDuration(_selected!));
+        var maxOffset = Math.Max(0, duration - _viewSpan);
+        // barra recem-visivel ainda nao medida (Collapsed nao mede) — usa o canvas
+        var trackW = BitrateBar.ActualWidth;
+        if (trackW < 20)
+            trackW = Math.Max(20, BitrateCanvas.ActualWidth - 16);
+        var thumbW = Math.Clamp(trackW * _viewSpan / duration, 24, trackW);
+        var left = (trackW - thumbW) * (_viewStart / Math.Max(0.001, maxOffset));
+        BitrateBarThumb.Width = thumbW;
+        BitrateBarThumb.Margin = new Thickness(left, 0, 0, 0);
+        if (_barThumbPainted is false)
+        {
+            // SystemAccentColorPrimaryBrush não existe nesta app: pinta o polegar via
+            // AccentColor() UMA vez (mesma cor da curva, com fallback)
+            BitrateBarThumb.Background = new SolidColorBrush(AccentColor());
+            _barThumbPainted = true;
+        }
+        BitrateBar.Visibility = maxOffset > 0.5 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    // ---- arrasto da barra própria (pan da janela) ----
+
+    private void BitrateBar_PointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        if (_bitrateProfile is null || _selected is null)
+            return;
+        var duration = EffectiveDuration(_selected);
+        if (duration - _viewSpan <= 0.5)
+            return; // janela cobre tudo — nada a navegar
+        var x = e.GetCurrentPoint(BitrateBar).Position.X;
+        var trackW = Math.Max(1.0, BitrateBar.ActualWidth);
+        BitrateBar.CapturePointer(e.Pointer);
+        _barDragging = true;
+        _barDragStartX = x;
+        // clique no trilho: a janela salta DIRETO pro ponto clicado (proporção do trilho)
+        var maxOffset = Math.Max(0, duration - _viewSpan);
+        _viewStart = Math.Clamp(x / trackW, 0, 1) * maxOffset;
+        _barDragStartView = _viewStart;
+        SyncScrollBar();
+        RenderBitrateProfile();
+        e.Handled = true;
+    }
+
+    private void BitrateBar_PointerMoved(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_barDragging)
+            return;
+        var duration = Math.Max(0.001, EffectiveDuration(_selected!));
+        var maxOffset = Math.Max(0, duration - _viewSpan);
+        var trackW = Math.Max(1.0, BitrateBar.ActualWidth);
+        var x = e.GetCurrentPoint(BitrateBar).Position.X;
+        _viewStart = Math.Clamp(_barDragStartView + (x - _barDragStartX) / trackW * duration, 0, maxOffset);
+        SyncScrollBar();
+        RenderBitrateProfile();
+        e.Handled = true;
+    }
+
+    private void BitrateBar_PointerReleased(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_barDragging)
+            return;
+        _barDragging = false;
+        BitrateBar.ReleasePointerCapture(e.Pointer);
+        e.Handled = true;
+    }
+
+    private void BitrateBar_PointerCaptureLost(object sender, PointerRoutedEventArgs e) =>
+        _barDragging = false;
+
+    /// <summary>kbps no instante dado (janela da curva que contém o tempo).</summary>
+    private double KbpsAt(double time)
+    {
+        if (_bitrateProfile is null || _bitrateProfile.Windows.Count == 0)
+            return 0;
+        return _bitrateProfile.Windows.FirstOrDefault(x => time >= x.Start && time < x.End)?.Kbps
+               ?? _bitrateProfile.Windows[^1].Kbps;
+    }
+
+    private void UpdateHover(double time, Windows.Foundation.Point pos)
+    {
+        BitrateHoverText.Text = $"{FormatTime(time)} · {KbpsAt(time):0} kbps";
+        BitrateHover.Visibility = Visibility.Visible;
+        var left = pos.X + 14;
+        var top = pos.Y + 14;
+        if (left + 140 > BitrateCanvas.ActualWidth)
+            left = pos.X - 150;
+        if (top + 30 > BitrateCanvas.ActualHeight)
+            top = pos.Y - 30;
+        BitrateHover.Margin = new Thickness(Math.Max(0, left), Math.Max(0, top), 0, 0);
+
+        // linha-guia vertical no ponto do hover
+        if (_bitrateHoverLine is null)
+        {
+            _bitrateHoverLine = ShapeLine(0, _plotTop, 0, _plotTop + _plotHeight,
+                Windows.UI.Color.FromArgb(110, 255, 255, 255), 1);
+            BitrateCanvas.Children.Add(_bitrateHoverLine);
+        }
+        _bitrateHoverLine.Visibility = Visibility.Visible;
+        var x = _plotLeft + (time - _viewStart) / Math.Max(0.001, _viewSpan) * _plotWidth;
+        _bitrateHoverLine.X1 = _bitrateHoverLine.X2 = x;
+    }
+
+    private void UpdateSelectionVisual()
+    {
+        if (_bitrateSelection is not { } sel)
+            return;
+        if (_bitrateSelRect is null)
+        {
+            _bitrateSelRect = DrawSelectionRect(sel);
+            return;
+        }
+        Canvas.SetLeft(_bitrateSelRect, _plotLeft + (sel.Start - _viewStart) / _viewSpan * _plotWidth);
+        _bitrateSelRect.Width = Math.Max(2, (sel.End - sel.Start) / _viewSpan * _plotWidth);
+    }
+
+    private void ShowSelectionChip()
+    {
+        if (_bitrateSelection is not { } sel || _selected is null)
+        {
+            BitrateChip.Visibility = Visibility.Collapsed;
+            return;
+        }
+        var duration = EffectiveDuration(_selected);
+        sel = (Math.Clamp(sel.Start, 0, duration), Math.Clamp(sel.End, 0, duration));
+        if (sel.End - sel.Start < BitrateMinSelectionSeconds)
+        {
+            // clique simples sem arrasto: nada a marcar
+            _bitrateSelection = null;
+            BitrateChip.Visibility = Visibility.Collapsed;
+            RenderBitrateProfile();
+            return;
+        }
+        // snap nas divisas existentes antes de tudo — o chip e o retângulo mostram
+        // os tempos JÁ ajustados, que são os que vão virar capítulo
+        sel = SnapToBoundaries(sel, duration);
+        if (sel.End - sel.Start < BitrateMinSelectionSeconds)
+        {
+            // snap colapsou o trecho (as pontas caíram na mesma divisa)
+            _bitrateSelection = null;
+            BitrateChip.Visibility = Visibility.Collapsed;
+            RenderBitrateProfile();
+            return;
+        }
+        _bitrateSelection = sel;
+        RenderBitrateProfile(); // retângulo pula pro lugar ajustado (feedback do snap)
+        BitrateChipText.Text = AppServices.Localizer.T("episodes.bitrate.chip",
+            FormatTime(sel.Start), FormatTime(sel.End),
+            SelectionAverageKbps(sel.Start, sel.End).ToString("0", CultureInfo.InvariantCulture));
+        BitrateChip.Visibility = Visibility.Visible;
+    }
+
+    /// <summary>Média ponderada pelo vão de cada janela dentro da seleção — é o bitrate
+    /// sugerido do capítulo temporário (a região de pico pede mais bits que a média).</summary>
+    private double SelectionAverageKbps(double start, double end)
+    {
+        if (_bitrateProfile is null || _bitrateProfile.Windows.Count == 0)
+            return 0;
+        double sum = 0, weight = 0;
+        foreach (var w in _bitrateProfile.Windows)
+        {
+            var s = Math.Max(w.Start, start);
+            var e = Math.Min(w.End, end);
+            var span = e - s;
+            if (span <= 0)
+                continue;
+            sum += w.Kbps * span;
+            weight += span;
+        }
+        return weight > 0 ? sum / weight : 0;
+    }
+
+    /// <summary>Rótulo "· 5678 kbps" ao lado do NOME de cada capítulo na grade (item do
+    /// dono): a média de bitrate REAL do vão do capítulo, medida nas janelas da curva
+    /// (ponderadas pelo vão — a mesma conta do tooltip do trecho selecionado). Roda quando
+    /// o perfil carrega e a cada mudança de fins (RecomputeChapterEnds); sem curva, limpa.</summary>
+    private void UpdateChapterKbpsLabels()
+    {
+        if (_bitrateProfile is null || _bitrateProfile.Windows.Count == 0)
+        {
+            foreach (var c in Chapters())
+                c.KbpsLabel = "";
+            return;
+        }
+        foreach (var c in Chapters())
+        {
+            var avg = SelectionAverageKbps(c.StartSeconds, c.EndSeconds);
+            c.KbpsLabel = avg > 0
+                ? AppServices.Localizer.T("episodes.chapterKbps", avg.ToString("0", CultureInfo.InvariantCulture))
+                : "";
+        }
+    }
+
+    /// <summary>Ajusta as pontas do trecho às divisas JÁ EXISTENTES da grade (tolerância
+    /// 0,5 s, para a divisa mais próxima de cada ponta): início que pegou 0,15s antes da
+    /// emenda assume a divisa exata (01:22.150 → 01:22.256, onde o anterior termina e este
+    /// começa), início que caiu 0,03s DEPOIS dela volta pra ela (senão nasce o micro-slinho
+    /// "capítulo anterior termina em 45.026") e o mesmo para o fim. Sem isso nasce um
+    /// micro-capítulo de centésimos entre dois capítulos, e a emenda fica torta.</summary>
+    private (double Start, double End) SnapToBoundaries((double Start, double End) sel, double duration)
+    {
+        const double snap = 0.5;
+        var boundaries = Chapters().Select(c => c.StartSeconds).Append(duration)
+            .Distinct().OrderBy(x => x).ToList();
+
+        var start = sel.Start;
+        var end = sel.End;
+
+        // início → divisa mais próxima dentro da tolerância (mantém o vão mínimo)
+        double? divisaInicio = null;
+        var distInicio = snap;
+        foreach (var b in boundaries)
+        {
+            var d = Math.Abs(b - start);
+            if (d <= distInicio && Math.Abs(end - b) >= BitrateMinSelectionSeconds)
+            {
+                divisaInicio = b;
+                distInicio = d;
+            }
+        }
+        if (divisaInicio is { } bi)
+            start = bi;
+
+        // fim → divisa mais próxima dentro da tolerância (mantém o vão mínimo)
+        double? divisaFim = null;
+        var distFim = snap;
+        foreach (var b in boundaries)
+        {
+            var d = Math.Abs(b - end);
+            if (d <= distFim && Math.Abs(b - start) >= BitrateMinSelectionSeconds)
+            {
+                divisaFim = b;
+                distFim = d;
+            }
+        }
+        if (divisaFim is { } bf)
+            end = bf;
+
+        return (start, end);
+    }
+
+    private void BtnClearBitrateSelection_Click(object sender, RoutedEventArgs e)
+    {
+        _bitrateSelection = null;
+        BitrateChip.Visibility = Visibility.Collapsed;
+        RenderBitrateProfile();
+    }
+
+    /// <summary>Divisão por cores (substituiu a Calibragem Automática): abre o MODAL DE
+    /// COMPRESSÃO (0–90%) e agrupa os blocos de 1 MINUTO da barra colorida em corridas de
+    /// mesma cor — cada corrida vira um capítulo TEMPORÁRIO com kbps = média ORIGINAL da
+    /// cor × fração inversa da compressão (nunca em cima do valor já comprimido: re-dividir
+    /// recalcula do perfil). Nunca vira marcador no arquivo final. A grade atual é
+    /// SUBSTITUÍDA: em grade comum cada corrida é um capítulo; em ordenada a corrida é
+    /// recortada por linha (offset virtual→corte invariante).</summary>
+    private async void BtnDivideByColor_Click(object sender, RoutedEventArgs e)
+    {
+        if (_selected is not { } ep)
+            return;
+        var t = AppServices.Localizer;
+
+        // a classificação por cor depende da sonda (duração) e do perfil de bitrate
+        if (AppServices.Probe is null)
+        {
+            ShowStatus(InfoBarSeverity.Error,
+                t.T("episodes.ffprobeMissingTitle"), t.T("episodes.ffprobeMissingMsg"));
+            return;
+        }
+        if (ep.Probed is null)
+            await ProbeEpisodeAsync(ep);
+        if (ChaptersList.ItemsSource is not ObservableCollection<ChapterItemViewModel> col || col.Count == 0)
+            return;
+
+        var profile = _bitrateProfile;
+        if (profile is null || profile.Windows.Count == 0 ||
+            Math.Abs(profile.DurationSeconds - EffectiveDuration(ep)) > 0.5)
+        {
+            try
+            {
+                profile = await BuildBitrateProfileAsync(ep, CancellationToken.None);
+            }
+            catch (Exception ex)
+            {
+                ShowStatus(InfoBarSeverity.Warning, t.T("episodes.divideByColor"), ex.Message);
+                return;
+            }
+        }
+        if (profile is null || profile.Windows.Count == 0)
+        {
+            ShowStatus(InfoBarSeverity.Warning, t.T("episodes.divideByColor"),
+                t.T("episodes.divide.noProfile"));
+            return;
+        }
+
+        var runs = BitrateProfileService.GroupRunsByLevel(profile, blockSeconds: 60);
+        if (runs.Count == 0)
+        {
+            ShowStatus(InfoBarSeverity.Warning, t.T("episodes.divideByColor"),
+                t.T("episodes.divide.noProfile"));
+            return;
+        }
+
+        var cfg = await GetSelectedCodecConfigAsync();
+
+        // MODAL DE COMPRESSÃO direto na divisão (pedido do dono: todo o cálculo parte
+        // SEMPRE das médias ORIGINAIS das cores — re-dividir recalcula do perfil, nunca
+        // do valor já comprimido da grade). 0% = médias cheias; teto de 90%.
+        var exemplo = Math.Max(50, (int)Math.Round(runs[0].Kbps / 50.0) * 50);
+        var slider = new Slider
+        {
+            Minimum = 0,
+            Maximum = 90,
+            StepFrequency = 1, // 1%: o dono quer escolher 88%, 89%… (não pular de 85 p/ 90)
+            Value = 0,
+            Header = t.T("episodes.divide.sliderHeader"),
+            MinWidth = 320,
+        };
+        var live = new TextBlock
+        {
+            FontSize = 12,
+            Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Gray),
+            TextWrapping = TextWrapping.Wrap,
+        };
+        void AtualizaPreview()
+        {
+            var p = (int)Math.Round(slider.Value);
+            live.Text = t.T("episodes.divide.sliderValueEx", p, 100 - p,
+                exemplo, Math.Max(50, (int)Math.Round(exemplo * (100 - p) / 100.0)));
+        }
+        slider.ValueChanged += (_, _) => AtualizaPreview();
+        AtualizaPreview();
+
+        var content = new StackPanel { Spacing = 10, MinWidth = 380 };
+        content.Children.Add(new TextBlock
+        {
+            Text = t.T("episodes.divide.confirmMsg", col.Count, runs.Count,
+                runs.Count(r => r.Level == BitrateBandLevel.Low),
+                runs.Count(r => r.Level == BitrateBandLevel.Mid),
+                runs.Count(r => r.Level == BitrateBandLevel.High)),
+            TextWrapping = TextWrapping.Wrap,
+        });
+        content.Children.Add(slider);
+        content.Children.Add(live);
+
+        var confirm = new ContentDialog
+        {
+            Title = t.T("episodes.divide.confirmTitle"),
+            Content = content,
+            PrimaryButtonText = t.T("episodes.divide.confirmPrimary"),
+            CloseButtonText = t.T("episodes.addDialog.cancel"),
+            DefaultButton = ContentDialogButton.Primary,
+            XamlRoot = this.XamlRoot,
+        };
+        if (await confirm.ShowAsync() != ContentDialogResult.Primary)
+            return;
+
+        var percento = (int)Math.Round(slider.Value);
+        var fator = (100 - percento) / 100.0;
+
+        // reconstrói a grade. Grade COMUM (tudo corta do próprio episódio): a CORRIDA
+        // INTEIRA vira um capítulo — as divisas da grade antiga NÃO podem partir uma
+        // mesma cor em dois capítulos (reclamação do dono: 0:59/2:29, limites de linhas
+        // anteriores, partiam corridas de 1 min). Grade ORDENADA: a corrida é recortada
+        // POR LINHA — um capítulo não pode encodear de dois arquivos linkados, então
+        // as emendas dos arquivos continuam dividindo (necessário para os cortes).
+        await Task.Yield(); // deixa o clique do dialog assentar antes de mexer na coleção
+        var ordenada = ep.Ordered is { Failed: false } || col.Any(r => r.SourcePath is not null);
+        var novas = new List<ChapterItemViewModel>();
+        foreach (var run in runs)
+        {
+            // média ORIGINAL da cor (arredondada p/ 50, critério de sempre) e a compressão
+            // incide SOBRE ELA — arredondamento p/ inteiro SEM passos de 50 (distorceria
+            // 460 → 450); piso 50 só como guarda. 0% = média cheia, sem re-arredondar.
+            var baseKbps = Math.Max(50, (int)Math.Round(run.Kbps / 50.0) * 50);
+            var kbps = percento == 0 ? baseKbps : Math.Max(50, (int)Math.Round(baseKbps * fator));
+            var titleKey = run.Level switch
+            {
+                BitrateBandLevel.Low => "episodes.divide.low",
+                BitrateBandLevel.Mid => "episodes.divide.mid",
+                _ => "episodes.divide.high",
+            };
+
+            if (!ordenada)
+            {
+                // herdando preset/CQ da linha que continha o INÍCIO da corrida
+                var row = col.FirstOrDefault(r => run.Start >= r.StartSeconds - 0.001 && run.Start < r.EndSeconds)
+                          ?? col.LastOrDefault();
+                var piece = new ChapterItemViewModel
+                {
+                    Title = t.T(titleKey),
+                    TimeRange = $"{FormatTime(run.Start)} → …",
+                    Class = BitrateClass.Critical, // temporário = critical (nunca marcador)
+                    TargetKbps = kbps,
+                    TargetLabel = BuildTargetLabel(BitrateClass.Critical, kbps, row?.Cq ?? 0, cfg),
+                    StartSeconds = run.Start,
+                    EndSeconds = run.End,
+                    CutStartSeconds = run.Start,
+                    CutEndSeconds = run.End,
+                    Include = true,
+                    IsTemporary = true,
+                    Preset = row?.Preset ?? 0,
+                    Cq = row?.Cq ?? 0,
+                };
+                HookChapter(piece);
+                novas.Add(piece);
+                continue;
+            }
+
+            foreach (var row in col.ToList())
+            {
+                var offset = row.StartSeconds - row.CutStartSeconds;
+                var from = Math.Max(run.Start, row.StartSeconds);
+                var to = Math.Min(run.End, row.EndSeconds);
+                if (to - from <= 0.001)
+                    continue; // corrida não alcança esta linha
+                var piece = new ChapterItemViewModel
+                {
+                    Title = t.T(titleKey),
+                    TimeRange = $"{FormatTime(from)} → …",
+                    Class = BitrateClass.Critical, // temporário = critical (nunca marcador)
+                    TargetKbps = kbps,
+                    TargetLabel = BuildTargetLabel(BitrateClass.Critical, kbps, row.Cq, cfg),
+                    StartSeconds = from,
+                    EndSeconds = to,
+                    SourcePath = row.SourcePath,
+                    CutStartSeconds = from - offset,
+                    CutEndSeconds = to - offset,
+                    Include = true,
+                    IsTemporary = true,
+                    Preset = row.Preset,
+                    Cq = row.Cq,
+                };
+                HookChapter(piece);
+                novas.Add(piece);
+            }
+        }
+        if (novas.Count == 0)
+            return;
+
+        col.Clear();
+        foreach (var piece in novas)
+            col.Add(piece);
+        // fins derivados + cortes recomputados + estimativa + rótulos + render do gráfico
+        RecomputeChapterEnds(ep);
+        // a divisão também persiste (o "Resetar Capítulos" do menu "Mais ..." volta à grade do vídeo)
+        SaveChapterEdits(ep);
+        await EvaluatePartFilesAsync(ep);
+        ShowStatus(InfoBarSeverity.Success, t.T("episodes.divideByColor"),
+            t.T("episodes.divide.done", novas.Count, runs.Count, percento, 100 - percento));
+    }
+
+    /// <summary>Cria DUAS divisas de uma vez: o trecho arrastado nasce como capítulo
+    /// temporário (bitrate = média do trecho) e o resto da linha ganha um capítulo novo
+    /// com a identidade do original. Respeita os invariantes da grade ordenada: o offset
+    /// virtual→corte de cada linha é herdado e os fins/cortes são recomputados por
+    /// RecomputeChapterEnds depois da inserção. Divisas que já existem nos limites do
+    /// trecho não são duplicadas (só a divisa que falta é criada).</summary>
+    private async void BtnCreateTempChapter_Click(object sender, RoutedEventArgs e)
+    {
+        if (_selected is null || _bitrateSelection is not { } sel)
+            return;
+        if (ChaptersList.ItemsSource is not ObservableCollection<ChapterItemViewModel> col || col.Count == 0)
+            return;
+
+        var duration = EffectiveDuration(_selected);
+        sel = (Math.Clamp(sel.Start, 0, duration), Math.Clamp(sel.End, 0, duration));
+        if (sel.End - sel.Start < BitrateMinSelectionSeconds)
+            return;
+
+        // linha que contém o início do trecho
+        var host = col.FirstOrDefault(c => sel.Start >= c.StartSeconds - 0.001 && sel.Start < c.EndSeconds)
+                   ?? col.LastOrDefault();
+        if (host is null)
+            return;
+
+        var startIsDivider = col.Any(c => Math.Abs(c.StartSeconds - sel.Start) < 0.001);
+        var endIsDivider = col.Any(c => Math.Abs(c.StartSeconds - sel.End) < 0.001) || sel.End >= duration - 0.001;
+        if (startIsDivider && endIsDivider)
+        {
+            ShowStatus(InfoBarSeverity.Warning, AppServices.Localizer.T("episodes.bitrate.noopTitle"),
+                AppServices.Localizer.T("episodes.bitrate.noopMsg"));
+            return;
+        }
+
+        var t = AppServices.Localizer;
+        var avg = SelectionAverageKbps(sel.Start, sel.End);
+        var kbps = Math.Max(50, (int)Math.Round(avg / 50.0) * 50);
+        var tempIndex = col.Count(c => c.IsTemporary) + 1;
+        var offset = host.StartSeconds - host.CutStartSeconds;
+        var cfg = await GetSelectedCodecConfigAsync();
+
+        // o trecho temporário em si — quando o início já é divisa, ele SUBSTITUI a linha
+        // do host (que começa exatamente ali), virando temporária com o bitrate do trecho
+        var chapterA = new ChapterItemViewModel
+        {
+            Number = host.Number,
+            Title = t.T("episodes.bitrate.tempTitle", tempIndex),
+            TimeRange = $"{FormatTime(sel.Start)} → …",
+            Class = BitrateClass.Critical,
+            TargetKbps = kbps,
+            TargetLabel = BuildTargetLabel(BitrateClass.Critical, kbps, host.Cq, cfg),
+            StartSeconds = sel.Start,
+            EndSeconds = sel.End,
+            SourcePath = host.SourcePath,
+            CutStartSeconds = sel.Start - offset,
+            CutEndSeconds = sel.End - offset,
+            Include = true,
+            IsTemporary = true,
+            Preset = host.Preset,
+            Cq = host.Cq,
+        };
+        HookChapter(chapterA);
+
+        // o resto da linha original — mantém título/classe/bitrate/marcações do host
+        ChapterItemViewModel? chapterB = null;
+        if (!endIsDivider)
+        {
+            chapterB = new ChapterItemViewModel
+            {
+                Title = host.Title,
+                TimeRange = $"{FormatTime(sel.End)} → …",
+                Class = host.Class,
+                TargetKbps = host.TargetKbps,
+                TargetLabel = BuildTargetLabel(host.Class, host.TargetKbps, host.Cq, cfg),
+                StartSeconds = sel.End,
+                EndSeconds = host.EndSeconds,
+                SourcePath = host.SourcePath,
+                CutStartSeconds = sel.End - offset,
+                CutEndSeconds = host.CutEndSeconds,
+                Include = host.Include,
+                IsTemporary = host.IsTemporary,
+                Preset = host.Preset,
+                Cq = host.Cq,
+            };
+            HookChapter(chapterB);
+        }
+
+        await Task.Yield(); // deixa o clique do chip assentar antes de mexer na coleção
+        var before = SnapshotChapters(col);
+        var hostIndex = col.IndexOf(host);
+        if (startIsDivider)
+        {
+            col[hostIndex] = chapterA;
+            if (chapterB is not null)
+                col.Insert(hostIndex + 1, chapterB);
+        }
+        else
+        {
+            col.Insert(hostIndex + 1, chapterA);
+            if (chapterB is not null)
+                col.Insert(hostIndex + 2, chapterB);
+        }
+
+        RecomputeChapterEnds(_selected);
+        SaveChapterEdits(_selected);
+        // inserir no meio RENUMERA os seguintes — as partes já encodeadas acompanham
+        await SyncPartFileNamesAsync(_selected, before);
+
+        _bitrateSelection = null;
+        BitrateChip.Visibility = Visibility.Collapsed;
+        ShowStatus(InfoBarSeverity.Success, t.T("episodes.bitrate.createdTitle"),
+            t.T("episodes.bitrate.created", FormatTime(sel.Start), FormatTime(sel.End), kbps));
     }
 
     // ---- Status das partes no disco (✓ tempo bate · ✗ não bate, clicável p/ remover) ----
@@ -1071,9 +1916,9 @@ public sealed partial class EpisodesPage : Page
             return;
         var baseName = Path.GetFileNameWithoutExtension(ep.FullPath);
         var root = AppServices.GetOutputDirectory();
-        // avalia as DUAS grades: a de calibragem também tem partes na pasta (com os
-        // nomes dos níveis) e o usuário pode conferir ✓/✗ em qualquer aba
-        foreach (var c in ep.Chapters.Concat(ep.CalibrationChapters))
+        // Snapshot antes do loop: o await da sonda pausa o foreach e a grade muda
+        // (criar temporário insere DUAS divisas) → "Collection was modified".
+        foreach (var c in ep.Chapters.ToList())
         {
             double? fileDuration = null;
             var path = JobPaths.PartPath(root, baseName, c.Number, c.Title);
@@ -1221,7 +2066,6 @@ public sealed partial class EpisodesPage : Page
         var col = FindOwningCollection(item);
         if (col is null)
             return;
-        var isCalibration = ReferenceEquals(col, CalibrationList.ItemsSource);
 
         var t = AppServices.Localizer;
         var cfg = await GetSelectedCodecConfigAsync();
@@ -1274,19 +2118,16 @@ public sealed partial class EpisodesPage : Page
             Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Gray),
             Visibility = Visibility.Collapsed,
         };
-        // classificar ao digitar (fora da Calibragem): renomear para "Abertura 2" etc.
-        // reclassifica na hora e adota o kbps padrão da série
-        if (!isCalibration)
+        // classificar ao digitar: renomear para "Abertura 2" etc. reclassifica na
+        // hora e adota o kbps padrão da série
+        title.TextChanged += (_, _) =>
         {
-            title.TextChanged += (_, _) =>
-            {
-                var cls = ChapterService.Classify(title.Text, KeywordsForClassify());
-                classHint.Text = t.T("episodes.addDialog.classHint", ClassLabel(cls));
-                classHint.Visibility = cls == BitrateClass.Episode ? Visibility.Collapsed : Visibility.Visible;
-                if (cls != BitrateClass.Episode && quality is { } box)
-                    box.Value = KbpsFor(cls, _selected?.Series);
-            };
-        }
+            var cls = ChapterService.Classify(title.Text, KeywordsForClassify());
+            classHint.Text = t.T("episodes.addDialog.classHint", ClassLabel(cls));
+            classHint.Visibility = cls == BitrateClass.Episode ? Visibility.Collapsed : Visibility.Visible;
+            if (cls != BitrateClass.Episode && quality is { } box)
+                box.Value = KbpsFor(cls, _selected?.Series);
+        };
 
         var panel = new StackPanel { Spacing = 10, MinWidth = 380 };
         panel.Children.Add(title);
@@ -1336,8 +2177,8 @@ public sealed partial class EpisodesPage : Page
             var kbpsValue = quality is { } q && !double.IsNaN(q.Value) ? (int)q.Value : item.TargetKbps;
             var cqValue = cq is { } c && !double.IsNaN(c.Value) ? (int)c.Value : 0;
             var newTitle = string.IsNullOrWhiteSpace(title.Text) ? item.Title : title.Text.Trim();
-            // fora da Calibragem o título decide a classe — renomear p/ "Abertura" vira abertura
-            var chapterClass = isCalibration ? item.Class : ChapterService.Classify(newTitle, KeywordsForClassify());
+            // o título decide a classe — renomear p/ "Abertura" vira abertura
+            var chapterClass = ChapterService.Classify(newTitle, KeywordsForClassify());
 
             await Task.Yield(); // deixa o dialog fechar antes de mexer na coleção
 
@@ -1347,19 +2188,22 @@ public sealed partial class EpisodesPage : Page
             if (index < 0)
                 return;
 
+            // offset virtual→corte é invariante por linha (capítulos ordenados): mover a
+            // divisa desloca o corte dentro do arquivo de origem na mesma medida
+            var cutOffset = item.StartSeconds - item.CutStartSeconds;
             var updated = new ChapterItemViewModel
             {
                 Number = item.Number,
                 Title = newTitle,
                 TimeRange = $"{FormatTime(startSeconds)} → …",
                 Class = chapterClass,
-                Calibration = item.Calibration,
                 TargetKbps = kbpsValue,
-                TargetLabel = item.Calibration is { } lvl
-                    ? BuildLevelTargetLabel(lvl, kbpsValue, cqValue, await GetSelectedCodecConfigAsync())
-                    : BuildTargetLabel(chapterClass, kbpsValue, cqValue, await GetSelectedCodecConfigAsync()),
+                TargetLabel = BuildTargetLabel(chapterClass, kbpsValue, cqValue, await GetSelectedCodecConfigAsync()),
                 StartSeconds = startSeconds,
                 EndSeconds = duration,
+                SourcePath = item.SourcePath,
+                CutStartSeconds = startSeconds - cutOffset,
+                CutEndSeconds = duration - cutOffset,
                 Include = item.Include,
                 IsTemporary = temporary.IsChecked == true,
                 Preset = presetValue,
@@ -1379,14 +2223,9 @@ public sealed partial class EpisodesPage : Page
             }
             col.Insert(insertAt, updated);
             RecomputeChapterEnds(_selected, [.. col]);
-            if (isCalibration)
-                SaveCalibration(_selected);
-            else
-            {
-                SaveChapterEdits(_selected);
-                // o kbps do capítulo vira o padrão da série (próxima encode parte daí)
-                await ApplySeriesKbpsWriteBackAsync(updated);
-            }
+            SaveChapterEdits(_selected);
+            // o kbps do capítulo vira o padrão da série (próxima encode parte daí)
+            await ApplySeriesKbpsWriteBackAsync(updated);
             // editar título/posição muda o NOME da parte — o arquivo acompanha
             await SyncPartFileNamesAsync(_selected, before, col);
         };
@@ -1589,8 +2428,7 @@ public sealed partial class EpisodesPage : Page
 
     private async Task UpdateSizeEstimateAsync()
     {
-        // a estimativa segue a grade da aba ativa (Capítulos ou Calibragem)
-        var selected = ActiveChapters().Where(c => c.Include).ToList();
+        var selected = Chapters().Where(c => c.Include).ToList();
         var totalDuration = selected.Sum(c => Math.Max(0, c.EndSeconds - c.StartSeconds));
 
         var cfg = await GetSelectedCodecConfigAsync();
@@ -1639,6 +2477,9 @@ public sealed partial class EpisodesPage : Page
         var enqueued = 0;
         var registered = 0;
         var totalReused = 0;
+        var upscaleBlocked = 0;
+        var av1anBlocked = 0;
+        var cutErrors = new List<string>();
 
         foreach (var ep in checkedEpisodes)
         {
@@ -1650,6 +2491,23 @@ public sealed partial class EpisodesPage : Page
             // capítulos originais do arquivo NÃO vão pro arquivo gerado.
             if (ep.Chapters.Count == 0)
                 continue;
+
+            // Capítulos ordenados + upscale ainda não combinam: o plano de upscale usa
+            // fps/dimensão do EPISÓDIO e as partes linkadas têm fps próprio (CLOP/CLED).
+            if (mode != UpscaleMode.None && ep.Ordered is { Failed: false })
+            {
+                upscaleBlocked++;
+                continue;
+            }
+
+            // Av1an não participa de capítulos ordenados: ele assume UM arquivo de origem e
+            // não garante saída CFR uniforme — e a trilha única do merge exige isso. Barra na
+            // fila (o QueueRunner segue com a falha explícita para jobs antigos que escaparem).
+            if (codec.StartsWith("av1an", StringComparison.Ordinal) && ep.Ordered is { Failed: false })
+            {
+                av1anBlocked++;
+                continue;
+            }
 
             var wasUnknown = ep.Series is null;
             var series = await EnsureSeriesAsync(ep);
@@ -1680,21 +2538,19 @@ public sealed partial class EpisodesPage : Page
             var baseName = Path.GetFileNameWithoutExtension(ep.FullPath);
             var reused = 0;
 
-            // Calibragem Automática definida para o episódio → os CORTES saem dos blocos
-            // de calibragem (todos temporários; kbps de cada nível) e a grade REGULAR vira
-            // o snapshot de capítulos do arquivo final. Sem calibragem, fluxo de sempre.
-            // A fonte é SEMPRE o store (calibracoes\): episódios marcados sem ter sido
-            // selecionados também têm a grade carregada.
-            var calibration = AppServices.Calibrations.Load(ep.FullPath);
-            var useCalibration = calibration is { Blocks.Count: > 0 };
-            if (useCalibration)
+            // grade atual = partes (temporários incluídos — cada um encodeia com o bitrate
+            // próprio e nunca vira capítulo no final). Os cortes são os da grade.
+            var parts = BuildEnqueueParts(ep);
+            // os cortes (tempos dentro de cada arquivo de origem) precisam caber neles —
+            // divisa movida além da duração do arquivo geraria -ss/-t fora do vídeo
+            var cutError = await ValidateOrderedCutsAsync(ep, parts);
+            if (cutError is not null)
             {
-                job.UseCalibration = true;
-                job.FinalChaptersJson = MergeService.BuildFinalChaptersJson(
-                    ep.Chapters.Select(c => new FinalChapter(c.Number, c.Title, c.StartSeconds)));
+                cutErrors.Add(cutError);
+                continue;
             }
 
-            foreach (var c in await BuildEnqueuePartsAsync(ep, calibration))
+            foreach (var c in parts)
             {
                 var partPath = JobPaths.PartPath(AppServices.GetOutputDirectory(), baseName, c.Number, c.Title);
                 var alreadyEncoded = !c.Include && File.Exists(partPath);
@@ -1710,8 +2566,11 @@ public sealed partial class EpisodesPage : Page
                     State = alreadyEncoded ? JobItemState.Done : JobItemState.Pending,
                     OutputPath = alreadyEncoded ? partPath : null,
                     Title = c.Title,
-                    StartSeconds = c.StartSeconds,
-                    EndSeconds = c.EndSeconds,
+                    // o JobItem carrega os CORTES (o -ss/-t corta dentro de SourcePath); o
+                    // tempo virtual da grade é reconstruído no merge (capítulos cumulativos)
+                    StartSeconds = c.CutStartSeconds,
+                    EndSeconds = c.CutEndSeconds,
+                    SourcePath = c.SourcePath,
                     Class = c.Class,
                     TargetKbps = c.TargetKbps,
                     IsTemporary = c.IsTemporary,
@@ -1736,48 +2595,75 @@ public sealed partial class EpisodesPage : Page
             ? t.T("episodes.nothingEnqueued")
             : t.T("episodes.enqueued", enqueued, totalParts, upscaleInfo) +
               (registered > 0 ? t.T("episodes.newSeries", registered) : "") +
-              (totalReused > 0 ? t.T("episodes.reused", totalReused) : "");
+              (totalReused > 0 ? t.T("episodes.reused", totalReused) : "") +
+              (upscaleBlocked > 0 ? " " + t.T("episodes.orderedUpscaleBlocked", upscaleBlocked) : "") +
+              (av1anBlocked > 0 ? " " + t.T("episodes.orderedAv1anBlocked", av1anBlocked) : "");
 
         ShowStatus(enqueued == 0 ? InfoBarSeverity.Warning : InfoBarSeverity.Success,
             enqueued == 0 ? t.T("episodes.nothingEnqueued") : t.T("queue.title"),
             EnqueueStatus.Text);
+
+        // erros de corte ficam por ÚLTIMO (o InfoBar é single-slot e o status de sucesso
+        // os apagaria) — é o erro que o usuário precisa ver para ajustar a grade
+        if (cutErrors.Count > 0)
+            ShowStatus(InfoBarSeverity.Error, t.T("episodes.orderedCutInvalidTitle"),
+                string.Join(Environment.NewLine, cutErrors));
     }
 
-    /// <summary>Parte a enfileirar — mesma forma para capítulo da grade normal e para bloco
-    /// de calibragem (o loop de criação de JobItem não distingue).</summary>
+    /// <summary>Confere que os cortes das partes (tempos dentro de cada arquivo de origem)
+    /// cabem nos arquivos: início negativo ou fim além da duração = divisa movida demais na
+    /// grade. Em episódio ORDENADO vale para TODAS as linhas — as do próprio episódio também
+    /// têm offset ≠ 0 (corte virtual vazia aqui gerou -ss além do EOF e SVT morrendo com
+    /// -22). Episódio comum: cortes == tempos virtuais, nada a checar. Devolve a mensagem de
+    /// erro do episódio ou null.</summary>
+    private async Task<string?> ValidateOrderedCutsAsync(EpisodeViewModel ep, List<EnqueuePart> parts)
+    {
+        var ordered = ep.Ordered is { Failed: false };
+        if (!ordered && parts.All(p => p.SourcePath is null))
+            return null;
+
+        var t = AppServices.Localizer;
+        var durations = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        foreach (var p in parts)
+        {
+            var source = p.SourcePath ?? ep.FullPath;
+            if (p.CutStartSeconds < -0.001)
+                return t.T("episodes.orderedCutInvalid", p.Title,
+                    $"{FormatTime(p.CutStartSeconds)} → {FormatTime(p.CutEndSeconds)}",
+                    Path.GetFileName(source), "0:00");
+            if (!durations.TryGetValue(source, out var sourceDuration))
+            {
+                try
+                {
+                    sourceDuration = (await AppServices.Probe!.ProbeAsync(source)).DurationSeconds;
+                }
+                catch (Exception ex)
+                {
+                    return t.T("episodes.orderedCutProbeFail", Path.GetFileName(source), ex.Message);
+                }
+                durations[source] = sourceDuration;
+            }
+            if (p.CutEndSeconds > sourceDuration + 0.5)
+                return t.T("episodes.orderedCutInvalid", p.Title,
+                    $"{FormatTime(p.CutStartSeconds)} → {FormatTime(p.CutEndSeconds)}",
+                    Path.GetFileName(source), FormatTime(sourceDuration));
+        }
+        return null;
+    }
+
+    /// <summary>Parte a enfileirar — espelha a linha da grade (o loop de criação de JobItem
+    /// não consome o VM direto). StartSeconds/EndSeconds = tempo VIRTUAL no arquivo final
+    /// (é o que vira capítulo/rodapé); CutStart/CutEnd = corte dentro de SourcePath (é o que
+    /// vai pro -ss/-t). Grades comuns: os dois pares são iguais.</summary>
     private sealed record EnqueuePart(
         int Number, string Title, double StartSeconds, double EndSeconds, int TargetKbps,
-        bool Include, bool IsTemporary, int Preset, int Cq, BitrateClass Class);
+        bool Include, bool IsTemporary, int Preset, int Cq, BitrateClass Class,
+        string? SourcePath = null, double CutStartSeconds = 0, double CutEndSeconds = 0);
 
-    /// <summary>Partes do episódio no enfileirar: COM calibragem salva, os blocos (todos
-    /// temporários — nunca viram capítulo no final; título = nome localizado do nível; alvo =
-    /// kbps do bloco, caindo para o valor corrente das settings quando o bloco não tem);
-    /// SEM calibragem, os capítulos da grade normal, como sempre.</summary>
-    private async Task<List<EnqueuePart>> BuildEnqueuePartsAsync(EpisodeViewModel ep, CalibrationData? calibration)
-    {
-        if (calibration is not { Blocks.Count: > 0 })
-            return [.. ep.Chapters.Select(c => new EnqueuePart(c.Number, c.Title, c.StartSeconds, c.EndSeconds,
-                c.TargetKbps, c.Include, c.IsTemporary, c.Preset, c.Cq, c.Class))];
-
-        var kbpsByLevel = await LoadCalibrationKbpsAsync();
-        var parts = new List<EnqueuePart>(calibration.Blocks.Count);
-        foreach (var b in calibration.Blocks)
-        {
-            var level = CalibrationStore.ParseLevel(b.Level);
-            parts.Add(new EnqueuePart(
-                b.Number,
-                LevelLabel(level),
-                b.StartSeconds,
-                b.EndSeconds,
-                b.TargetKbps > 0 ? b.TargetKbps : kbpsByLevel[(int)level] ?? 0,
-                b.Include,
-                IsTemporary: true,
-                b.Preset,
-                b.Cq,
-                BitrateClass.Episode));
-        }
-        return parts;
-    }
+    private static List<EnqueuePart> BuildEnqueueParts(EpisodeViewModel ep) =>
+        [.. ep.Chapters.Select(c => new EnqueuePart(c.Number, c.Title, c.StartSeconds, c.EndSeconds,
+            c.TargetKbps, c.Include, c.IsTemporary, c.Preset, c.Cq, c.Class, c.SourcePath,
+            c.CutStartSeconds, c.CutEndSeconds))];
 
     private static string FormatTime(double seconds)
     {

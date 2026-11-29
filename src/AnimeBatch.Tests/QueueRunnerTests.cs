@@ -774,7 +774,7 @@ public class QueueRunnerTests : IDisposable
         public string? LastChaptersOverride;
 
         public Task MergeAsync(
-            IReadOnlyList<(string PartPath, string Title, double StartSeconds, double EndSeconds, bool IsCritical)> parts,
+            IReadOnlyList<(string PartPath, string Title, double StartSeconds, double EndSeconds, bool IsCritical, bool IsTemporary)> parts,
             string finalPath, string chaptersPath, CancellationToken ct, string? chaptersTxtOverride = null)
         {
             MergeCalls++;

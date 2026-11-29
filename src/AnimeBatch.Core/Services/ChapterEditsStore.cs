@@ -19,7 +19,13 @@ public record ChapterEditRecord(
     bool Include,
     bool IsTemporary,
     int Preset = 0,
-    int Cq = 0);
+    int Cq = 0,
+    string? SourcePath = null,
+    /// <summary>Tempos de corte dentro de <see cref="SourcePath"/> (capítulos ordenados;
+    /// StartSeconds/EndSeconds persistidos são a linha do tempo VIRTUAL do arquivo final).
+    /// Null = corte igual ao tempo virtual (grades comuns e JSONs antigos).</summary>
+    double? CutStartSeconds = null,
+    double? CutEndSeconds = null);
 
 /// <summary>
 /// Arquivos de capítulos editados (%LOCALAPPDATA%\AnimeBatch\chapters-edits): ao adicionar
@@ -87,7 +93,12 @@ public class ChapterEditsStore
                     !c.TryGetProperty("Include", out var inc) || inc.ValueKind != JsonValueKind.False,
                     c.TryGetProperty("IsTemporary", out var tmp) && tmp.ValueKind == JsonValueKind.True,
                     c.TryGetProperty("Preset", out var pr) && pr.TryGetInt32(out var pv) ? pv : 0,
-                    c.TryGetProperty("Cq", out var cq) && cq.TryGetInt32(out var cv) ? cv : 0));
+                    c.TryGetProperty("Cq", out var cq) && cq.TryGetInt32(out var cv) ? cv : 0,
+                    c.TryGetProperty("SourcePath", out var sp) ? sp.GetString() : null,
+                    c.TryGetProperty("CutStartSeconds", out var cs2) && cs2.ValueKind == JsonValueKind.Number
+                        && cs2.TryGetDouble(out var csv) ? csv : null,
+                    c.TryGetProperty("CutEndSeconds", out var ce2) && ce2.ValueKind == JsonValueKind.Number
+                        && ce2.TryGetDouble(out var cev) ? cev : null));
             }
             return list;
         }

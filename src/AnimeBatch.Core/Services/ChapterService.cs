@@ -24,6 +24,20 @@ public class ChapterService
     public List<ChapterRange> BuildRanges(IReadOnlyList<ChapterInfo> chapters, double duration)
     {
         const double epsilon = 0.001;
+
+        // Assinatura de edição ORDENADA mal-sondada (ffprobe achata capítulos com
+        // ChapterSegmentUID para o início 0 — o "Episodio" da grade viria depois como um
+        // range 0→fim classificado pelo TÍTULO do capítulo anterior, ex.: episódio inteiro
+        // como "Ending"). Sem o resolvedor de links, um capítulo único cobrindo o vídeo
+        // inteiro é o único plano honesto.
+        if (chapters.Count > 1 &&
+            chapters.Select(c => c.StartSeconds).Distinct().Count() != chapters.Count)
+        {
+            return duration > 0
+                ? [new ChapterRange(1, "Capitulo 1", 0, duration)]
+                : [];
+        }
+
         var ranges = new List<ChapterRange>();
 
         for (var i = 0; i < chapters.Count; i++)

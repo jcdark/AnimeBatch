@@ -18,6 +18,11 @@ public class JobItem
 
     public double EndSeconds { get; set; }
 
+    /// <summary>Arquivo de origem DESTE trecho (capítulos ordenados: abertura/encerramento
+    /// vêm dos MKVs linkados do release — StartSeconds/EndSeconds são tempos DENTRO deste
+    /// arquivo). Null = o SourcePath do próprio Job.</summary>
+    public string? SourcePath { get; set; }
+
     public BitrateClass Class { get; set; } = BitrateClass.Episode;
 
     public int TargetKbps { get; set; }

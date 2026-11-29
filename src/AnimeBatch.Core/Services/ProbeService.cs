@@ -79,10 +79,17 @@ public class ProbeService : Queueing.IProbeStage
                 {
                     width = s.TryGetProperty("width", out var wEl) && wEl.TryGetInt32(out var w) ? w : 0;
                     height = s.TryGetProperty("height", out var hEl) && hEl.TryGetInt32(out var h) ? h : 0;
-                    // avg_frame_rate primeiro ("24000/1001"); cai pro r_frame_rate se vier "0/0"
-                    var fpsValue = s.TryGetProperty("avg_frame_rate", out var avgEl) ? avgEl.GetString() : null;
-                    if (ParseFps(fpsValue) <= 0)
-                        fpsValue = s.TryGetProperty("r_frame_rate", out var rEl) ? rEl.GetString() : null;
+                    // Mux antigo grava avg_frame_rate MENTIROSO (125/1 — duração de pacote 8ms
+                    // no Matroska) com a cadência REAL no r_frame_rate (24000/1001). Vídeo
+                    // > 61fps é cabeçalho quebrado (teto NTSC 59.94): usa o primeiro candidato
+                    // plausível; sem nenhum, comportamento antigo (avg → r).
+                    var avgValue = s.TryGetProperty("avg_frame_rate", out var avgEl) ? avgEl.GetString() : null;
+                    var rValue = s.TryGetProperty("r_frame_rate", out var rEl) ? rEl.GetString() : null;
+                    var fpsValue =
+                        ParseFps(avgValue) is > 0 and <= 61 ? avgValue
+                        : ParseFps(rValue) is > 0 and <= 61 ? rValue
+                        : ParseFps(avgValue) > 0 ? avgValue
+                        : rValue;
                     fps = ParseFps(fpsValue);
                     if (fps > 0)
                         fpsRatio = fpsValue ?? "";

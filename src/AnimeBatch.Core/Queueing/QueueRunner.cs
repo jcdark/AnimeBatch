@@ -44,7 +44,7 @@ public interface IEncodeStage
 public interface IMergeStage
 {
     Task MergeAsync(
-        IReadOnlyList<(string PartPath, string Title, double StartSeconds, double EndSeconds, bool IsCritical)> parts,
+        IReadOnlyList<(string PartPath, string Title, double StartSeconds, double EndSeconds, bool IsCritical, bool IsTemporary)> parts,
         string finalPath, string chaptersPath, CancellationToken ct,
         string? chaptersTxtOverride = null);
 }
@@ -409,6 +409,86 @@ public class QueueRunner
         }
     }
 
+    /// <summary>Segunda passada do merge: legendas da MÍDIA ORIGINAL no arquivo final
+    /// (pedido do dono 29/11). Stream copy SEM re-encode e SEM cortar a legenda — ela entra
+    /// INTEIRA de cada fonte de origem (faixas `s` + attachments/fontes `t`), com o offset
+    /// virtual do trecho: 0 nos episódios comuns (a linha do tempo do final É a original) e
+    /// `-itsoffset` nos ordenados para as legendas de cada linkado caírem no lugar certo
+    /// (validado em laboratório: nomes/idiomas/timing preservados; legendas que começam
+    /// antes do corte NÃO são cortadas — abordagem escolhida justamente para não perder
+    /// nenhuma). Fonte sem legenda é omitida; sem legenda nenhuma não há remux.
+    /// BEST-EFFORT: qualquer falha vai para o crash.log e o final segue sem legendas —
+    /// nunca derruba o job que já terminou de mesclar.</summary>
+    private async Task CarrySubtitlesAsync(
+        Job job, List<(JobItem Item, string Path)> doneParts, string finalPath,
+        EpisodeInfo jobSourceInfo, Dictionary<string, EpisodeInfo> sourceProbes, CancellationToken ct)
+    {
+        var ffmpeg = _d.Tools.FfmpegPath;
+        if (ffmpeg is null || doneParts.Count == 0)
+            return;
+
+        // fontes distintas NA ORDEM das partes; offset = início VIRTUAL do trecho − corte
+        // da parte. Comum: virtual == corte → 0. Ordenado: desloca p/ posição no final
+        // (mesma conta do cursor de BuildCumulativeChaptersTxt).
+        var sources = new List<(string Source, double Offset)>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var virtualStart = 0.0;
+        foreach (var (item, _) in doneParts.OrderBy(p => p.Item.Order))
+        {
+            var source = item.SourcePath ?? job.SourcePath;
+            if (seen.Add(source))
+                sources.Add((source, virtualStart - item.StartSeconds));
+            virtualStart += Math.Max(0.001, item.EndSeconds - item.StartSeconds);
+        }
+
+        // fonte sem faixa de legenda nenhuma é omitida (sonda com cache quando já existe)
+        var comLegendas = new List<(string Source, double Offset)>();
+        foreach (var (source, offset) in sources)
+        {
+            EpisodeInfo? srcInfo;
+            if (string.Equals(source, job.SourcePath, StringComparison.OrdinalIgnoreCase))
+                srcInfo = jobSourceInfo;
+            else if (!sourceProbes.TryGetValue(source, out srcInfo!))
+                sourceProbes[source] = srcInfo =
+                    await _d.Probe!.ProbeAsync(source, ct).ConfigureAwait(false);
+            if (srcInfo is { SubtitleStreams.Count: > 0 })
+                comLegendas.Add((source, offset));
+        }
+        if (comLegendas.Count == 0)
+            return;
+
+        var outPath = Path.Combine(
+            Path.GetDirectoryName(finalPath)!,
+            Path.GetFileNameWithoutExtension(finalPath) + "_com_legendas.mkv");
+        try
+        {
+            var args = EncodeService.BuildSubtitlePassArgs(finalPath, outPath, comLegendas);
+            var (_, stderr, ok) = await Task.Run(
+                () => ProcessRunner.CaptureWithStderr(ffmpeg, args, 600_000), ct).ConfigureAwait(false);
+            if (ok && File.Exists(outPath) && new FileInfo(outPath).Length > 0)
+            {
+                File.Move(outPath, finalPath, overwrite: true);
+            }
+            else
+            {
+                throw new InvalidOperationException(
+                    $"ffmpeg não anexou as legendas: {ProcessRunner.Truncate(stderr, 400)}");
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // pausa/parada no meio do carry: o tmp parcial é apagado e o job segue o fluxo
+            // normal de cancelamento (o final sem legendas é refeito na próxima tentativa)
+            TryDelete(outPath);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            TryDelete(outPath);
+            _d.LogCrash?.Invoke("SubtitleCarry", ex);
+        }
+    }
+
     /// <summary>QC de qualidade da parte (setting queue.qualityCheck): libvmaf origem×parte
     /// gravado no item. BEST-EFFORT: qualquer falha é só logada — medição nunca derruba a fila
     /// nem muda o estado (Done) que a parte já tem. Roda ANTES do delete do intermediário
@@ -417,6 +497,8 @@ public class QueueRunner
     {
         if (!_qualityCheck || _d.Quality is null)
             return;
+        if (e.Item.SourcePath is not null)
+            return; // parte de capítulo ordenado: a "origem" do VMAF estaria em OUTRO arquivo
         try
         {
             var req = new QualityCheckRequest(e.SourcePath, e.Ref.StartSeconds, e.Duration, e.OutPath);
@@ -452,6 +534,16 @@ public class QueueRunner
         var cfg = await _d.EncodeConfigs.GetAsync(codec).ConfigureAwait(false);
         var isNvenc = codec.StartsWith("nvenc", StringComparison.Ordinal);
         var doneParts = new List<(JobItem Item, string Path)>();
+
+        // Capítulos ordenados: partes com SourcePath próprio (opening/ending vêm dos MKVs
+        // linkados do release). O av1an não participa — ele assume um único arquivo de
+        // origem; falha explícita em vez de gerar trilha com fps quebrado no merge.
+        var hasExternalParts = items.Any(i => i.SourcePath is not null);
+        if (hasExternalParts && codec.StartsWith("av1an", StringComparison.Ordinal))
+            throw new InvalidOperationException(
+                "O motor Av1an não suporta episódios com capítulos ordenados (abertura/encerramento " +
+                "em arquivos externos). Escolha outro codec para este episódio.");
+        var sourceProbes = new Dictionary<string, EpisodeInfo>(StringComparer.OrdinalIgnoreCase);
 
         // Fase 1: upscale (uma parte por vez — o estágio já paraleliza dentro) e montagem
         // das pendências de encode. Fase 2: encode sequencial ou em paralelo por GPU.
@@ -521,12 +613,29 @@ public class QueueRunner
             var rate = RateFor(itemCfg, item);
             if (job.UseCalibration)
                 rate = $"{rate} · {item.Title}";
+
+            // Origem do trecho: episódio comum = o próprio arquivo; capítulo ordenado =
+            // o arquivo linkado da parte (sonda DELE saem as canalidades p/ bitrate AAC).
+            var itemSource = upscaledIntermediates ? intermediatePath : item.SourcePath ?? job.SourcePath;
+            EpisodeInfo? srcInfo = null;
+            if (!upscaledIntermediates)
+            {
+                if (itemSource == job.SourcePath)
+                    srcInfo = info;
+                else if (!sourceProbes.TryGetValue(itemSource, out srcInfo!))
+                    sourceProbes[itemSource] = srcInfo =
+                        await _d.Probe!.ProbeAsync(itemSource, ct).ConfigureAwait(false);
+            }
+
             pending.Add(new PendingEncode(
                 item, outPath, upscaledIntermediates ? intermediatePath : null,
-                upscaledIntermediates ? intermediatePath : job.SourcePath,
+                itemSource,
                 upscaledIntermediates
                     ? new EncodeService.JobItemRef(0, itemDuration, item.TargetKbps)
-                    : new EncodeService.JobItemRef(item.StartSeconds, item.EndSeconds, item.TargetKbps),
+                    : new EncodeService.JobItemRef(
+                        item.StartSeconds, item.EndSeconds, item.TargetKbps,
+                        srcInfo?.AudioStreams.Select(a => a.Channels).ToList(),
+                        hasExternalParts ? info.FpsRatio : ""),
                 Path.Combine(workDir, $"pass_{item.Order:00}"),
                 itemDuration,
                 itemCfg,
@@ -574,7 +683,8 @@ public class QueueRunner
         var mergeParts = doneParts
             .OrderBy(p => p.Item.Order)
             .Select(e => (PartPath: e.Path, e.Item.Title, e.Item.StartSeconds, e.Item.EndSeconds,
-                IsCritical: e.Item.Class == BitrateClass.Critical || e.Item.IsTemporary))
+                IsCritical: e.Item.Class == BitrateClass.Critical || e.Item.IsTemporary,
+                IsTemporary: e.Item.IsTemporary))
             .ToList();
         // Job com Calibragem Automática: TODAS as partes são temporárias (não gerariam
         // entrada nenhuma) — os capítulos do arquivo final saem do snapshot da grade
@@ -586,7 +696,21 @@ public class QueueRunner
             if (finals is { Count: > 0 })
                 chaptersTxtOverride = MergeService.BuildFinalChaptersTxt(finals);
         }
+        else if (hasExternalParts)
+        {
+            // Capítulos ordenados: cada parte carrega tempos DENTRO do próprio arquivo
+            // (opening é 0→1:28 do CLOP, não do episódio) — o chapters.txt do final é
+            // CUMULATIVO (posição = soma das durações das anteriores).
+            chaptersTxtOverride = MergeService.BuildCumulativeChaptersTxt(
+                mergeParts.Select(p => (p.Title, p.StartSeconds, p.EndSeconds, p.IsCritical, p.IsTemporary)));
+        }
         await merge.MergeAsync(mergeParts, finalPath, chaptersPath, ct, chaptersTxtOverride).ConfigureAwait(false);
+
+        // Legendas da MÍDIA ORIGINAL no arquivo final (pedido do dono 29/11): o encode leva
+        // só vídeo+áudio e o merge juntava as partes SEM legendas. Segunda passada em stream
+        // copy anexa TODAS as faixas de legenda + attachments/fontes da origem, INTEIRAS
+        // (sem cortar em pedaços — posições e descrições preservadas).
+        await CarrySubtitlesAsync(job, doneParts, finalPath, info, sourceProbes, ct).ConfigureAwait(false);
 
         // Histórico (tela de Séries → Arquivos Convertidos)
         var series = await _d.Series

@@ -20,9 +20,17 @@ internal static class AppServices
     public static Localization Localizer { get; private set; } = new();
     public static QueueRunner Queue { get; private set; } = null!;
     public static ProbeService? Probe { get; private set; }
+
+    /// <summary>Resolvedor de capítulos ordenados (MKVs com Opening/Ending linkados por
+    /// ChapterSegmentUID). Null sem mkvextract/mkvmerge em tools — os episódios seguem o
+    /// fluxo normal (com a guarda de grade torta no ChapterService).</summary>
+    public static OrderedChaptersService? OrderedChapters { get; private set; }
+
+    /// <summary>Perfil de bitrate por tempo (gráfico da tela Episódios). Null sem ffprobe
+    /// em tools\ — o painel de bitrate some, o resto da tela segue normal.</summary>
+    public static BitrateProfileService? BitrateProfiles { get; private set; }
     public static ChapterService Chapters { get; } = new();
     public static ChapterEditsStore ChapterEdits { get; } = new();
-    public static CalibrationStore Calibrations { get; } = new();
 
     /// <summary>Append de exceções não tratadas em data\crash.log (pasta do app).</summary>
     public static void LogCrash(string source, Exception ex)
@@ -181,7 +189,12 @@ internal static class AppServices
         Settings = new SettingsRepository(DbFactory);
         Tools = new ToolsLocator(extraDirs: ReadToolsExtraDirs(Settings));
         if (Tools.FfprobePath is not null)
+        {
             Probe = new ProbeService(Tools.FfprobePath);
+            BitrateProfiles = new BitrateProfileService(Tools.FfprobePath);
+        }
+        if (Tools.MkvExtractPath is not null && Tools.MkvMergePath is not null)
+            OrderedChapters = new OrderedChaptersService(Tools.MkvExtractPath, Tools.MkvMergePath);
 
         Series = new SeriesRepository(DbFactory);
         Keywords = new KeywordRepository(DbFactory);
